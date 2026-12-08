@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=openSUSE Updater
+GenericName=System Updater
+Comment=Check for and install openSUSE Leap and Tumbleweed updates
+Exec=tumbleweed-updater
+Icon=tumbleweed-updater
+Terminal=false
+Categories=System;PackageManager;Qt;
+Keywords=update;upgrade;zypper;dup;tumbleweed;leap;
+StartupNotify=true

@@ -1,0 +1,31 @@
+openSUSE Updater Change Log
+===========================
+
+Beta .03
+--------
+- Fixed the installer: added the missing tumbleweed-updater.desktop menu entry,
+  so the install finishes and openSUSE Updater appears in the application menu.
+- Fixed the update count (it showed one less; a single update showed as none).
+- The update check warns when repositories are out of date, since the list may
+  then miss updates, and suggests Refresh Repositories.
+- After Refresh Repositories or Install Updates, the check runs again by itself.
+- On Tumbleweed, notes that zypper dup can also remove or replace packages.
+- Leap Micro and MicroOS are not treated as Leap/Tumbleweed (they update with
+  transactional-update).
+- The installer finds python3-qt6 under its real package name (python313-PyQt6).
+
+Beta .02
+--------
+- Added optional KDE Plasma taskbar pinning to the installer. (Broken?)
+- Added an external, user-editable CHANGELOG.txt file. (You are reading it....)
+- Added a Change Log button to the updater window. (its how you got hear....)
+- Added automatic openSUSE Leap and Tumbleweed detection. (Needs testing on Leap)
+- Leap uses zypper update (or just up); Tumbleweed uses zypper dup.
+- The System card displays the detected distribution version.
+
+Beta .01
+--------
+- Initial beta release with update checking, repository refresh, graphical
+  authentication, live zypper output, and update confirmation.
+
+This is a plain-text file. You can add notes or edit entries as needed.
