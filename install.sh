@@ -14,6 +14,37 @@ if ! rpm -q --whatprovides python3-qt6 >/dev/null 2>&1; then
     sudo zypper --non-interactive install python3-qt6
 fi
 
+# Close a running copy (in the system tray, or its window) first, so the new version is the one that runs
+# afterwards. It refuses while it is installing updates; then this installer stops without changing anything.
+running_pids() { pgrep -u "$(id -u)" -f '/usr/libexec/tumbleweed-updater/tumbleweed_updater.py' || true; }
+was_running=false
+if [[ -n "$(running_pids)" ]]; then
+    was_running=true
+    echo "Closing the running openSUSE Updater..."
+    quit_status=0
+    QT_QPA_PLATFORM=offscreen python3 "$app_dir/tumbleweed_updater.py" --quit || quit_status=$?
+    if [[ $quit_status -eq 2 ]]; then
+        echo "openSUSE Updater is installing updates. Let it finish, then run this installer again."
+        exit 1
+    fi
+    # Versions before Beta .05 don't answer: close them, unless they are running zypper or flatpak
+    for pid in $(running_pids); do
+        if pgrep -P "$pid" >/dev/null 2>&1; then
+            echo "openSUSE Updater is running a command (process $pid). Let it finish, then run this installer again."
+            exit 1
+        fi
+        kill "$pid" 2>/dev/null || true
+    done
+    for _ in $(seq 50); do
+        [[ -z "$(running_pids)" ]] && break
+        sleep 0.1
+    done
+    if [[ -n "$(running_pids)" ]]; then
+        echo "openSUSE Updater didn't close. Quit it from its tray icon, then run this installer again."
+        exit 1
+    fi
+fi
+
 echo "Installing openSUSE Updater..."
 sudo install -Dm755 "$app_dir/tumbleweed_updater.py" /usr/libexec/tumbleweed-updater/tumbleweed_updater.py
 sudo install -Dm644 "$app_dir/tumbleweed-updater.svg" /usr/libexec/tumbleweed-updater/tumbleweed-updater.svg
@@ -44,10 +75,6 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now tumbleweed-updater-refresh.timer
 echo "Enabled the repository refresh timer (every 6 hours)."
 
-# A copy already running in the system tray keeps the old version until it is restarted
-if pgrep -u "$(id -u)" -f '/usr/libexec/tumbleweed-updater/tumbleweed_updater.py' >/dev/null 2>&1; then
-    echo "openSUSE Updater is running (in the system tray?): quit it from the tray icon and start it again to use this version."
-fi
 
 pin_to_plasma_taskbar() {
     local qdbus_command=""
@@ -118,6 +145,23 @@ if [[ -t 0 ]]; then
     done
 else
     echo "No interactive terminal detected; skipping the optional taskbar shortcut."
+fi
+
+# Start the new version: in the system tray when that preference is on (even if it wasn't running just now),
+# or its window again if it was open. --tray --restart starts nothing when the tray preference is off.
+user_settings="${XDG_CONFIG_HOME:-$HOME/.config}/Gumshoe.Tech/openSUSE Updater.conf"
+tray_on=false
+if [[ -f "$user_settings" ]] && awk '/^\[/{in_tray=($0=="[tray]")} in_tray && $0=="enabled=true"{found=1} END{exit !found}' "$user_settings"; then
+    tray_on=true
+fi
+if [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]]; then
+    if [[ "$tray_on" == true ]]; then
+        setsid -f /usr/bin/tumbleweed-updater --tray --restart >/dev/null 2>&1 < /dev/null
+        echo "Started openSUSE Updater in the system tray."
+    elif [[ "$was_running" == true ]]; then
+        setsid -f /usr/bin/tumbleweed-updater --restart >/dev/null 2>&1 < /dev/null
+        echo "Started the new version of openSUSE Updater again."
+    fi
 fi
 
 echo "Installed. Open your application menu and search for openSUSE Updater."

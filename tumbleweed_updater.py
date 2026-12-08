@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -45,7 +46,7 @@ except ImportError:
 
 
 GENERIC_APP_NAME = "openSUSE Updater"
-VERSION = "Beta .04"
+VERSION = "Beta .05"
 ANSI_ESCAPE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 TABLE_RULE = re.compile(r"^-+(\+-+)+\s*$")       # the ---+----+--- line under a zypper table's header
 
@@ -184,6 +185,22 @@ def set_autostart(enabled: bool) -> None:
             pass
 
 
+def flatpak_path() -> str | None:
+    return shutil.which("flatpak")
+
+
+def flatpak_wanted() -> bool:
+    return bool(flatpak_path()) and setting_bool("flatpak/enabled", True)
+
+
+FLATPAK_REF = re.compile(r"^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+\t")
+
+
+def count_flatpak_updates(text: str) -> int:
+    """Lines of 'flatpak remote-ls --updates --columns=application,branch': one app or runtime per line."""
+    return sum(1 for line in text.splitlines() if FLATPAK_REF.match(line))
+
+
 def stale_repositories(text: str) -> list[str]:
     """Repositories zypper calls out of date ("Repository 'X' is out-of-date"); its notes wrap over lines."""
     return re.findall(r"Repository '([^']+)' is\s+out-of-date", text)
@@ -248,6 +265,24 @@ class PreferencesDialog(QDialog):
         explanation.setObjectName("Muted")
         layout.addWidget(explanation)
 
+        flatpak_heading = QLabel("Flatpak")
+        flatpak_heading.setObjectName("SectionLabel")
+        layout.addSpacing(12)
+        layout.addWidget(flatpak_heading)
+        self.flatpak_checkbox = QCheckBox("Also check for and install Flatpak app updates")
+        self.flatpak_checkbox.setChecked(setting_bool("flatpak/enabled", True))
+        layout.addWidget(self.flatpak_checkbox)
+        if flatpak_path():
+            flatpak_text = ("Flatpak apps and runtimes are updated with flatpak update, separately from the system "
+                            "updates. Apps installed for all users may ask for your administrator password.")
+        else:
+            flatpak_text = "Flatpak isn't installed."
+            self.flatpak_checkbox.setEnabled(False)
+        flatpak_explanation = QLabel(flatpak_text)
+        flatpak_explanation.setWordWrap(True)
+        flatpak_explanation.setObjectName("Muted")
+        layout.addWidget(flatpak_explanation)
+
         tray_heading = QLabel("System tray")
         tray_heading.setObjectName("SectionLabel")
         layout.addSpacing(12)
@@ -309,7 +344,12 @@ class UpdaterWindow(QMainWindow):
         self.tray: QSystemTrayIcon | None = None
         self.quitting = False
         self.told_about_tray = False
-        self.last_notified_count = 0
+        self.last_notified = (0, 0)     # (system, Flatpak) updates the last notification was about
+        self.system_count: int | None = None
+        self.system_stale = False
+        self.flatpak_count: int | None = None
+        self.flatpak_available: bool | None = None
+        self.flatpak_output_start = 0
         self.check_timer = QTimer(self)
         self.check_timer.timeout.connect(self.background_check)
         self.os_info = read_os_release()
@@ -370,10 +410,15 @@ class UpdaterWindow(QMainWindow):
     def _update_tray_tooltip(self) -> None:
         if not self.tray:
             return
-        if self.updates_available is True:
-            text = self.upgrade_button.text().replace("Install Updates", "Updates available")
-        elif self.updates_available is False:
-            text = "The system is up to date"
+        parts = []
+        if self.system_count:
+            parts.append(f"{self.system_count} system update{'s' if self.system_count != 1 else ''}")
+        if flatpak_wanted() and self.flatpak_count:
+            parts.append(f"{self.flatpak_count} Flatpak update{'s' if self.flatpak_count != 1 else ''}")
+        if parts:
+            text = " and ".join(parts) + " available"
+        elif self.system_count == 0 and (self.flatpak_count == 0 or not flatpak_wanted()):
+            text = "Everything is up to date"
         else:
             text = "Updates not checked yet"
         self.tray.setToolTip(f"{self.app_name}: {text}")
@@ -388,21 +433,36 @@ class UpdaterWindow(QMainWindow):
             return                          # something is running; the next timer round checks again
         self.check_updates()
 
-    def _notify(self, count: int) -> None:
-        """A desktop notification for new updates: once per count, not on every check."""
-        if count == 0:
-            self.last_notified_count = 0
+    def _notify(self, system: int, flatpak: int) -> None:
+        """A desktop notification when there are more updates than last time: not on every check."""
+        previous = self.last_notified
+        if system <= previous[0] and flatpak <= previous[1]:
+            self.last_notified = (system, flatpak)      # fewer (some installed) or the same: no new notification
             return
-        if not self.tray or not setting_bool("tray/notify", True) or count == self.last_notified_count:
+        if not self.tray or not setting_bool("tray/notify", True):
             return
         if self.isVisible() and self.isActiveWindow():
-            return                          # the window shows it already
-        self.last_notified_count = count
-        word = "update is" if count == 1 else "updates are"
-        self.tray.showMessage("Updates available", f"{count} {word} available. Click to open {self.app_name}.",
+            self.last_notified = (system, flatpak)      # the window shows it already
+            return
+        self.last_notified = (system, flatpak)
+        parts = []
+        if system:
+            parts.append(f"{system} system update{'s' if system != 1 else ''}")
+        if flatpak:
+            parts.append(f"{flatpak} Flatpak update{'s' if flatpak != 1 else ''}")
+        verb = "is" if system + flatpak == 1 else "are"
+        self.tray.showMessage("Updates available", f"{' and '.join(parts)} {verb} available. Click to open {self.app_name}.",
                               self.app_icon, 15000)
 
+    def busy_with_system_change(self) -> bool:
+        """Installing updates, refreshing or changing a preference (a check can simply be stopped)."""
+        return bool(self.process and self.process.state() != QProcess.ProcessState.NotRunning
+                    and self.action_name not in ("checking", "checking-flatpak"))
+
     def quit_app(self) -> None:
+        if self.process and self.process.state() != QProcess.ProcessState.NotRunning and not self.busy_with_system_change():
+            self.process.kill()                 # only a check: stop it
+            self.process.waitForFinished(2000)
         if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
             self.bring_to_front()
             QMessageBox.information(self, self.app_name, "An update operation is still running. Wait until it has finished.")
@@ -472,6 +532,11 @@ class UpdaterWindow(QMainWindow):
         controls.addWidget(self.refresh_button)
         controls.addStretch()
         controls.addWidget(self.upgrade_button)
+        self.flatpak_button = QPushButton("Update Flatpak Apps")
+        self.flatpak_button.setObjectName("PrimaryButton")
+        self.flatpak_button.clicked.connect(self.confirm_flatpak_update)
+        self.flatpak_button.setVisible(flatpak_wanted())
+        controls.addWidget(self.flatpak_button)
         layout.addLayout(controls)
 
         options = QHBoxLayout()
@@ -598,6 +663,8 @@ class UpdaterWindow(QMainWindow):
         self.upgrade_button.setEnabled(
             enabled and self.platform in {"leap", "tumbleweed"} and self.updates_available is not False
         )
+        self.flatpak_button.setVisible(flatpak_wanted())
+        self.flatpak_button.setEnabled(enabled and flatpak_wanted() and self.flatpak_available is not False)
 
     def _show_update_state(self, count: int | None, stale: bool) -> None:
         """The Install button after a check: no updates (greyed out) or how many there are."""
@@ -613,14 +680,17 @@ class UpdaterWindow(QMainWindow):
         self._update_tray_tooltip()
         self._set_buttons(not (self.process and self.process.state() != QProcess.ProcessState.NotRunning))
 
-    def _run(self, program: str, arguments: list[str], action: str, display_command: str) -> None:
+    def _run(self, program: str, arguments: list[str], action: str, display_command: str, clear: bool = True) -> None:
         if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
             return
         self.action_name = action
-        self.output.clear()
+        if clear:
+            self.output.clear()
+        else:
+            self._append("\n")
         self._append(f"$ {display_command}\n\n")
         self.command_label.setText(f"Command: {display_command}")
-        self._set_busy(True, action)
+        self._set_busy(True, action.replace("-", " "))
 
         self.process = QProcess(self)
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -654,17 +724,13 @@ class UpdaterWindow(QMainWindow):
                 text = self.output.toPlainText()
                 count = count_table_rows(text)
                 stale = stale_repositories(text)
-                shown = str(count) if count else "System current or none listed"
                 if stale:
-                    shown += "<br><span style='color:#fbbf24'>Repositories out of date: refresh them</span>"
                     self._append(
                         f"\n{len(stale)} repositories are out of date, so this list may miss updates. "
                         "Press Refresh Repositories to update them; the check runs again afterwards.\n"
                     )
-                self.update_count_label.setText(f"<b>Updates</b><br>{shown}")
+                self.system_count, self.system_stale = count, bool(stale)
                 self._show_update_state(count, bool(stale))
-                if not stale:
-                    self._notify(count)
                 self.last_check_label.setText(f"<b>Last checked</b><br>{now}")
                 if self.platform == "tumbleweed" and count:
                     self._append(
@@ -678,14 +744,32 @@ class UpdaterWindow(QMainWindow):
             if self.after_success:
                 callback, self.after_success = self.after_success, None
                 callback()
-            if self.action_name in ("refreshing", "upgrading"):
+            if self.action_name == "checking-flatpak":
+                text = self.output.toPlainText()[self.flatpak_output_start:]
+                self.flatpak_count = count_flatpak_updates(text)
+                if self.flatpak_count:
+                    self._append(f"{self.flatpak_count} Flatpak apps and runtimes can be updated.\n")
+                self._finish_check()
+            if self.action_name == "checking":
+                self.process = None
+                if flatpak_wanted():
+                    QTimer.singleShot(0, self.check_flatpak)
+                else:
+                    self._finish_check()
+                return
+            if self.action_name in ("refreshing", "upgrading", "updating-flatpak"):
                 self.process = None
                 QTimer.singleShot(0, self._check_after_change)
                 return
         else:
             self.after_success = None
             if self.action_name == "checking":
+                self.system_count, self.system_stale = None, False
                 self._show_update_state(None, False)     # the check failed: don't claim there are no updates
+                self._finish_check()
+            elif self.action_name == "checking-flatpak":
+                self.flatpak_count = None
+                self._finish_check()
             self.status_badge.setText("ATTENTION")
             self.status_badge.setStyleSheet("background:#7f1d1d;color:#fecaca;")
             self._append(f"\nCommand ended with exit code {exit_code}. Review the details above.\n")
@@ -705,8 +789,13 @@ class UpdaterWindow(QMainWindow):
         store.setValue("tray/autostart", dialog.autostart_checkbox.isChecked())
         store.setValue("tray/notify", dialog.notify_checkbox.isChecked())
         store.setValue("tray/interval_hours", dialog.interval_spin.value())
+        store.setValue("flatpak/enabled", dialog.flatpak_checkbox.isChecked())
         store.sync()
         self.apply_tray_settings()
+        if self.system_count is not None:
+            self._finish_check()
+        else:
+            self._set_buttons(True)
         want_off = dialog.discover_checkbox.isChecked()
         if want_off == discover_off:
             if want_off and not notifier_hidden():      # PackageKit off already; make sure the pop-ups are too
@@ -737,6 +826,58 @@ class UpdaterWindow(QMainWindow):
             self.output.moveCursor(QTextCursor.MoveOperation.Start)
             self.output.insertPlainText(previous.rstrip() + "\n\n")
             self.output.moveCursor(QTextCursor.MoveOperation.End)
+
+    def check_flatpak(self) -> None:
+        self.flatpak_output_start = len(self.output.toPlainText())
+        self._run(flatpak_path() or "flatpak", ["remote-ls", "--updates", "--columns=application,branch"],
+                  "checking-flatpak", "flatpak remote-ls --updates", clear=False)
+
+    def _finish_check(self) -> None:
+        """Both checks are done (or failed): the Updates card, the buttons, the tray and a notification."""
+        if self.system_count is None:
+            system = "System: not known (the check failed)"
+        elif self.system_count == 0:
+            system = "System: up to date"
+        else:
+            system = f"System: {self.system_count}"
+        if self.system_stale:
+            system += "<br><span style='color:#fbbf24'>Repositories out of date: refresh them</span>"
+        parts = [system]
+        if flatpak_wanted():
+            if self.flatpak_count is None:
+                parts.append("Flatpak: not known")
+                self.flatpak_available = None
+            elif self.flatpak_count == 0:
+                parts.append("Flatpak: up to date")
+                self.flatpak_available = False
+            else:
+                parts.append(f"Flatpak: {self.flatpak_count}")
+                self.flatpak_available = True
+            self.flatpak_button.setText(
+                f"Update Flatpak Apps ({self.flatpak_count})" if self.flatpak_count
+                else "Flatpak Apps Up to Date" if self.flatpak_count == 0 else "Update Flatpak Apps")
+        self.update_count_label.setText("<b>Updates</b><br>" + "<br>".join(parts))
+        self._update_tray_tooltip()
+        self._set_buttons(not (self.process and self.process.state() != QProcess.ProcessState.NotRunning))
+        system_new = self.system_count if (self.system_count and not self.system_stale) else 0
+        self._notify(system_new, (self.flatpak_count or 0) if flatpak_wanted() else 0)
+
+    def confirm_flatpak_update(self) -> None:
+        flatpak = flatpak_path()
+        if not flatpak:
+            return
+        command = "flatpak update --noninteractive -y"
+        answer = QMessageBox.question(
+            self,
+            "Update Flatpak apps?",
+            "This updates all Flatpak apps and runtimes.\n\n"
+            f"Command: {command}\n\n"
+            "Apps installed for all users may ask for your administrator password.",
+            QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._run(flatpak, ["update", "--noninteractive", "-y"], "updating-flatpak", command)
 
     def check_updates(self) -> None:
         self._run(
@@ -852,39 +993,90 @@ class UpdaterWindow(QMainWindow):
         event.accept()
 
 
-def main() -> int:
-    app = QApplication(sys.argv)
-    app.setApplicationName(GENERIC_APP_NAME)
-    app.setOrganizationName("Gumshoe.Tech")
-    start_in_tray = "--tray" in sys.argv[1:]
-
-    # One copy per user: a second start (from the menu) brings up the running one, e.g. the one in the tray.
-    server_name = f"tumbleweed-updater-{os.getuid()}"
-    other = QLocalSocket()
-    other.connectToServer(server_name)
-    if other.waitForConnected(500):
-        if not start_in_tray:
-            other.write(b"show\n")
-            other.waitForBytesWritten(500)
-        other.disconnectFromServer()
-        return 0
+def listen_for_other_copies(window: "UpdaterWindow", server_name: str) -> QLocalServer:
+    """Requests from other copies: show (started from the menu) and quit (from the installer)."""
     QLocalServer.removeServer(server_name)      # left over from a copy that crashed
     server = QLocalServer()
     server.listen(server_name)
 
-    window = UpdaterWindow()
-
     def other_copy_started() -> None:
         connection = server.nextPendingConnection()
-        if connection:
-            connection.disconnected.connect(connection.deleteLater)
-            window.bring_to_front()
-    server.newConnection.connect(other_copy_started)
+        if not connection:
+            return
+        connection.disconnected.connect(connection.deleteLater)
 
-    if start_in_tray:
+        def message() -> None:
+            request = bytes(connection.readAll()).decode(errors="replace").strip()
+            if request == "quit":               # from the installer, before it replaces this version
+                if window.busy_with_system_change():
+                    connection.write(b"busy\n")
+                    connection.flush()
+                    return
+                connection.write(b"ok\n")
+                connection.flush()
+                connection.waitForBytesWritten(500)
+                server.close()
+                window.quit_app()
+            elif request == "show":
+                window.bring_to_front()
+        connection.readyRead.connect(message)
+    server.newConnection.connect(other_copy_started)
+    return server
+
+
+def quit_running_copy(server_name: str) -> int:
+    """--quit (used by the installer): ask the running copy to close.
+    0 = closed or not running, 2 = it is installing updates, 3 = it didn't answer (an older version)."""
+    other = QLocalSocket()
+    other.connectToServer(server_name)
+    if not other.waitForConnected(500):
+        return 0
+    other.write(b"quit\n")
+    other.waitForBytesWritten(1000)
+    if not other.waitForReadyRead(3000):
+        return 3
+    answer = bytes(other.readAll()).decode(errors="replace").strip()
+    if answer == "busy":
+        return 2
+    for _ in range(50):                  # wait until it has gone
+        probe = QLocalSocket()
+        probe.connectToServer(server_name)
+        if not probe.waitForConnected(100):
+            return 0
+        probe.disconnectFromServer()
+        time.sleep(0.1)
+    return 3
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    app.setApplicationName(GENERIC_APP_NAME)
+    app.setOrganizationName("Gumshoe.Tech")
+    arguments = sys.argv[1:]
+    start_in_tray = "--tray" in arguments
+    restarted = "--restart" in arguments        # started again by the installer after an update
+    server_name = f"tumbleweed-updater-{os.getuid()}"
+
+    if "--quit" in arguments:
+        return quit_running_copy(server_name)
+
+    # One copy per user: a second start (from the menu) brings up the running one, e.g. the one in the tray.
+    other = QLocalSocket()
+    other.connectToServer(server_name)
+    if other.waitForConnected(500):
+        if not start_in_tray and not restarted:
+            other.write(b"show\n")
+            other.waitForBytesWritten(500)
+        other.disconnectFromServer()
+        return 0
+    window = UpdaterWindow()
+    server = listen_for_other_copies(window, server_name)
+
+    if start_in_tray or (restarted and window.tray_wanted()):
         if not window.tray_wanted():
             return 0                    # the tray was turned off since this autostart entry was written
-        QTimer.singleShot(90 * 1000, window.background_check)     # at login: give the network a moment
+        # at login, give the network a moment; after an update, check soon
+        QTimer.singleShot((5 if restarted else 90) * 1000, window.background_check)
     else:
         window.show()
         QTimer.singleShot(350, window.check_updates)

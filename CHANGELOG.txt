@@ -1,6 +1,19 @@
 openSUSE Updater Change Log
 ===========================
 
+Beta .05
+--------
+- Checks for Flatpak app updates too (flatpak remote-ls --updates) and shows
+  them next to the system updates; Update Flatpak Apps runs flatpak update.
+  The tray tooltip and notifications include both. A notification appears
+  only when there are more updates than at the last one. Can be turned off in
+  Preferences.
+- The installer closes a running copy (also the one in the system tray) before
+  installing, and afterwards starts the new version in the tray whenever the
+  tray preference is on, also if it wasn't running at that moment (or its
+  window again if it was open). It stops without changing anything while the
+  running copy is installing updates.
+
 Beta .04
 --------
 - Added a Settings menu with Preferences (Ctrl+,).

@@ -1,6 +1,6 @@
 # openSUSE Leap and Tumbleweed Updater
 
-**Updater Version Beta .04**
+**Updater Version Beta .05**
 
 A focused Qt 6 desktop interface for checking and installing updates on openSUSE
 Leap and Tumbleweed. It detects the platform automatically and displays its
@@ -21,6 +21,7 @@ version in the System card.
 - Warns before interrupting a package operation
 - **Settings › Preferences** can turn off system updates in KDE Discover, so they
   run only through this app (see below)
+- Also checks for and installs **Flatpak** app updates (can be turned off)
 - Optionally runs in the **system tray**, checks for updates on a schedule and
   shows a notification when updates are available (see below)
 
@@ -39,6 +40,11 @@ Then search the Plasma application menu for **openSUSE Updater**. The window
 title changes automatically to **Tumbleweed Updater** or **Leap Updater**.
 
 The installer adds `python3-qt6` if it is not already installed.
+
+If openSUSE Updater is running (also in the system tray), the installer closes
+it first. Afterwards it starts the new version in the system tray when **Keep
+running in the system tray** is on, also if it wasn't running at that moment. While it is installing updates,
+the installer stops without changing anything: run it again when they're done.
 
 The installer also enables `tumbleweed-updater-refresh.timer`, which refreshes
 the repositories every 6 hours so the system tray's checks see new updates.
@@ -61,6 +67,16 @@ Discover can still install Flatpak apps and firmware updates. Other tools that
 use PackageKit stop working too, such as Cockpit's Software Updates page.
 Untick the option to undo both (`systemctl unmask packagekit.service`, and the
 notifier starts again).
+
+## Flatpak apps
+
+zypper doesn't see Flatpak apps, so the updater checks them separately with
+`flatpak remote-ls --updates` (as your user, no password) and shows both counts:
+**System** and **Flatpak**. **Update Flatpak Apps** runs
+`flatpak update --noninteractive -y`; apps installed for all users may ask for
+your administrator password. Notifications include both. Turn it off in
+**Settings › Preferences… › Flatpak**. The button is hidden when Flatpak isn't
+installed.
 
 ## Preferences: system tray and notifications
 
