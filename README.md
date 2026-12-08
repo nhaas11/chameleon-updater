@@ -1,6 +1,6 @@
 # openSUSE Leap and Tumbleweed Updater
 
-**Updater Version Beta .06**
+**Updater Version Beta .07**
 
 A focused Qt 6 desktop interface for checking and installing updates on openSUSE
 Leap and Tumbleweed. It detects the platform automatically and displays its
@@ -140,12 +140,23 @@ sudo zypper --non-interactive update
 ```
 
 If automatic license acceptance is selected, the app adds
-`--auto-agree-with-licenses` before the `dup` or `update` subcommand. For
-example, Tumbleweed uses:
+`--auto-agree-with-licenses` after the `dup` or `update` subcommand (it is an
+option of those subcommands). For example, Tumbleweed uses:
 
 ```bash
-sudo zypper --non-interactive --auto-agree-with-licenses dup
+sudo zypper --non-interactive dup --auto-agree-with-licenses
 ```
+
+Without it, an update that needs a license accepted (for example a new NVIDIA
+driver from NVIDIA's repository) stops with "Aborting installation due to the
+need for license confirmation". The app then explains this and offers to accept
+the licenses and run the update again.
+
+With NVIDIA's CUDA repository added next to NVIDIA's openSUSE driver
+repository, `zypper dup` can stop with a file conflict: CUDA's own driver
+libraries (`libnvidia-ml`, `libnvidia-cfg-G07`) would replace files of the
+installed driver. The app recognizes this and offers to lock those packages
+(`sudo zypper addlock libnvidia-ml libnvidia-cfg-G07`) and run the update again.
 
 If zypper requires an interactive decision that cannot be safely answered in
 non-interactive mode, it stops and reports the issue in the output panel.

@@ -1,6 +1,20 @@
 openSUSE Updater Change Log
 ===========================
 
+Beta .07
+--------
+- Fixed "Automatically accept package license agreements": the option was put
+  before dup/update, where zypper rejects it ("The flag
+  --auto-agree-with-licenses is not known", exit code 2). It never worked.
+- When an update stops because a package needs its license accepted (for
+  example a new NVIDIA driver from NVIDIA's repository), the app explains it
+  and offers to accept the licenses and run the update again.
+- When an update stops because NVIDIA's CUDA repository's driver libraries
+  (libnvidia-ml, libnvidia-cfg-G07) would replace files of the NVIDIA driver
+  from NVIDIA's openSUSE repository, the app explains it and offers to lock
+  them (zypper addlock) and run the update again. (Replacing the files would
+  mix two driver versions and break the NVIDIA driver.)
+
 Beta .06
 --------
 - Fixed Update Flatpak Apps for apps installed for all users: they failed

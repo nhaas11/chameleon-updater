@@ -46,7 +46,7 @@ except ImportError:
 
 
 GENERIC_APP_NAME = "openSUSE Updater"
-VERSION = "Beta .06"
+VERSION = "Beta .07"
 ANSI_ESCAPE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 TABLE_RULE = re.compile(r"^-+(\+-+)+\s*$")       # the ---+----+--- line under a zypper table's header
 
@@ -183,6 +183,44 @@ def set_autostart(enabled: bool) -> None:
                 path.unlink()
         except OSError:
             pass
+
+
+def needs_license(text: str) -> bool:
+    """zypper --non-interactive aborted because a package needs its license accepted."""
+    return "need for license confirmation" in text or "--auto-agree-with-licenses option" in text
+
+
+# zypper's file conflict report:
+#   File /usr/lib64/libnvidia-ml.so.1
+#     from install of
+#        libnvidia-ml-595.91.07-1.x86_64 (cuda)
+#     conflicts with file from package
+#        nvidia-compute-G06-580.196.07-49.1.x86_64 (@System)
+FILE_CONFLICT = re.compile(
+    r"^File (?P<path>\S.*)\n\s+from install of\n\s+(?P<new>\S+) \((?P<new_repo>[^)]*)\)\n"
+    r"\s+conflicts with file from (?:package|install of)\n\s+(?P<old>\S+) \((?P<old_repo>[^)]*)\)", re.M)
+# NVIDIA's CUDA repository packages driver libraries of its own driver generation under these names; with a driver
+# from NVIDIA's openSUSE repository (nvidia-compute-G06, ...) zypper dup takes them as its replacement.
+CUDA_DRIVER_LIBS = re.compile(r"^(libnvidia-ml|libnvidia-cfg-G\d+)$")
+
+
+def package_name(nevra: str) -> str:
+    """libnvidia-ml-595.91.07-1.x86_64 -> libnvidia-ml"""
+    return nevra.rsplit(".", 1)[0].rsplit("-", 2)[0]
+
+
+def file_conflicts(text: str) -> list[dict[str, str]]:
+    return [match.groupdict() for match in FILE_CONFLICT.finditer(text)]
+
+
+def cuda_driver_conflict(text: str) -> list[str]:
+    """Names of CUDA's driver libraries that conflict with the installed NVIDIA driver (empty: not this problem)."""
+    names = set()
+    for conflict in file_conflicts(text):
+        new, old = package_name(conflict["new"]), package_name(conflict["old"])
+        if CUDA_DRIVER_LIBS.match(new) and old.startswith("nvidia-"):
+            names.add(new)
+    return sorted(names)
 
 
 def flatpak_path() -> str | None:
@@ -785,6 +823,10 @@ class UpdaterWindow(QMainWindow):
             elif self.action_name == "checking-flatpak":
                 self.flatpak_count = None
                 self._finish_check()
+            elif self.action_name == "upgrading" and needs_license(self.output.toPlainText()):
+                QTimer.singleShot(0, self._offer_license_retry)
+            elif self.action_name == "upgrading" and cuda_driver_conflict(self.output.toPlainText()):
+                QTimer.singleShot(0, self._offer_cuda_lock)
             self.status_badge.setText("ATTENTION")
             self.status_badge.setStyleSheet("background:#7f1d1d;color:#fecaca;")
             self._append(f"\nCommand ended with exit code {exit_code}. Review the details above.\n")
@@ -942,7 +984,7 @@ class UpdaterWindow(QMainWindow):
         subcommand = "dup" if self.platform == "tumbleweed" else "update"
         command = f"sudo zypper --non-interactive {subcommand}"
         if self.license_checkbox.isChecked():
-            command = f"sudo zypper --non-interactive --auto-agree-with-licenses {subcommand}"
+            command = f"sudo zypper --non-interactive {subcommand} --auto-agree-with-licenses"
         operation_text = (
             "This will download and install the current Tumbleweed distribution snapshot."
             if self.platform == "tumbleweed"
@@ -959,14 +1001,75 @@ class UpdaterWindow(QMainWindow):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
+        self._start_upgrade()
+
+    def _offer_license_retry(self) -> None:
+        """zypper stopped because a package asks to accept its license, which it can't ask about here."""
+        nvidia = "nvidia" in self.output.toPlainText().lower()
+        which = (" It is probably the NVIDIA graphics driver from NVIDIA's repository, whose updates come with "
+                 "NVIDIA's license.") if nvidia else ""
+        self._append(
+            "\nThe update stopped because a package asks you to accept its license agreement." + which +
+            " Nothing was changed.\n")
+        answer = QMessageBox.question(
+            self,
+            "License agreement needed",
+            "The update stopped because a package asks you to accept its license agreement." + which +
+            " Nothing was changed.\n\n"
+            "Accept the license agreements and run the update again?\n"
+            "(This ticks \"Automatically accept package license agreements\".)",
+            QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.license_checkbox.setChecked(True)
+            self._start_upgrade()
+
+    def _offer_cuda_lock(self) -> None:
+        """CUDA's driver libraries would replace files of the NVIDIA driver from NVIDIA's openSUSE repository."""
+        names = cuda_driver_conflict(self.output.toPlainText())
+        if not names:
+            return
+        listed = ", ".join(names)
+        explanation = (
+            f"The update stopped because NVIDIA's CUDA repository offers its own driver libraries ({listed}) "
+            "that would replace files of your NVIDIA driver from NVIDIA's openSUSE repository. Mixing the two "
+            "driver versions breaks the NVIDIA driver (nvidia-smi, CUDA), so zypper stopped. Nothing was changed."
+        )
+        self._append("\n" + explanation + "\n")
+        answer = QMessageBox.question(
+            self,
+            "NVIDIA driver conflict",
+            explanation + "\n\n"
+            f"Lock {listed}, so zypper never installs them (your NVIDIA driver and CUDA keep working), and run "
+            f"the update again?\n\nCommand: sudo zypper addlock {' '.join(names)}\n"
+            f"(Undo later with: sudo zypper removelock {' '.join(names)})",
+            QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
         if not shutil.which("pkexec"):
             QMessageBox.critical(self, self.app_name, "pkexec is required for graphical administrator authentication.")
             return
+        # the update starts once the lock is in place (a moment later: this command's output is finished first)
+        self.after_success = lambda: QTimer.singleShot(0, self._start_upgrade)
+        self._run("/usr/bin/pkexec", ["/usr/bin/zypper", "--non-interactive", "addlock"] + names,
+                  "locking", f"sudo zypper addlock {' '.join(names)}", clear=False)
 
-        args = ["/usr/bin/zypper", "--non-interactive"]
+    def _start_upgrade(self) -> None:
+        if not shutil.which("pkexec"):
+            QMessageBox.critical(self, self.app_name, "pkexec is required for graphical administrator authentication.")
+            return
+        subcommand = "dup" if self.platform == "tumbleweed" else "update"
+        command = f"sudo zypper --non-interactive {subcommand}"
+        if self.license_checkbox.isChecked():
+            command = f"sudo zypper --non-interactive {subcommand} --auto-agree-with-licenses"
+        # --auto-agree-with-licenses is an option of dup/update: it goes after the subcommand (before it,
+        # zypper stops with "The flag --auto-agree-with-licenses is not known", exit code 2)
+        args = ["/usr/bin/zypper", "--non-interactive", subcommand]
         if self.license_checkbox.isChecked():
             args.append("--auto-agree-with-licenses")
-        args.append(subcommand)
         self._run("/usr/bin/pkexec", args, "upgrading", command)
 
     def cancel_process(self) -> None:
