@@ -1,6 +1,14 @@
 openSUSE Updater Change Log
 ===========================
 
+Beta .06
+--------
+- Fixed Update Flatpak Apps for apps installed for all users: they failed
+  with "Flatpak system operation Deploy not allowed for user", because
+  flatpak --noninteractive doesn't ask for a password. They are now updated
+  through the password dialog (pkexec flatpak update --system), with one
+  prompt; your own apps follow without a password.
+
 Beta .05
 --------
 - Checks for Flatpak app updates too (flatpak remote-ls --updates) and shows

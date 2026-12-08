@@ -46,7 +46,7 @@ except ImportError:
 
 
 GENERIC_APP_NAME = "openSUSE Updater"
-VERSION = "Beta .05"
+VERSION = "Beta .06"
 ANSI_ESCAPE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 TABLE_RULE = re.compile(r"^-+(\+-+)+\s*$")       # the ---+----+--- line under a zypper table's header
 
@@ -191,6 +191,15 @@ def flatpak_path() -> str | None:
 
 def flatpak_wanted() -> bool:
     return bool(flatpak_path()) and setting_bool("flatpak/enabled", True)
+
+
+def flatpak_installed_refs(flatpak: str, installation: str) -> int:
+    """How many apps and runtimes are installed in --system or --user."""
+    try:
+        result = subprocess.run([flatpak, "list", installation, "--columns=ref"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    return sum(1 for line in result.stdout.splitlines() if line.strip()) if result.returncode == 0 else 0
 
 
 FLATPAK_REF = re.compile(r"^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+\t")
@@ -350,6 +359,7 @@ class UpdaterWindow(QMainWindow):
         self.flatpak_count: int | None = None
         self.flatpak_available: bool | None = None
         self.flatpak_output_start = 0
+        self.flatpak_steps: list[tuple[str, list[str], str]] = []
         self.check_timer = QTimer(self)
         self.check_timer.timeout.connect(self.background_check)
         self.os_info = read_os_release()
@@ -757,12 +767,17 @@ class UpdaterWindow(QMainWindow):
                 else:
                     self._finish_check()
                 return
+            if self.action_name == "updating-flatpak" and self.flatpak_steps:
+                self.process = None
+                QTimer.singleShot(0, self._next_flatpak_step)
+                return
             if self.action_name in ("refreshing", "upgrading", "updating-flatpak"):
                 self.process = None
                 QTimer.singleShot(0, self._check_after_change)
                 return
         else:
             self.after_success = None
+            self.flatpak_steps = []
             if self.action_name == "checking":
                 self.system_count, self.system_stale = None, False
                 self._show_update_state(None, False)     # the check failed: don't claim there are no updates
@@ -863,21 +878,46 @@ class UpdaterWindow(QMainWindow):
         self._notify(system_new, (self.flatpak_count or 0) if flatpak_wanted() else 0)
 
     def confirm_flatpak_update(self) -> None:
+        """Apps installed for all users (system) need administrator rights: flatpak run through pkexec, with one
+        password prompt. (Run as the user with --noninteractive, flatpak may not ask, so it was refused:
+        "Flatpak system operation Deploy not allowed for user".) The user's own apps need no password."""
         flatpak = flatpak_path()
         if not flatpak:
             return
-        command = "flatpak update --noninteractive -y"
+        steps = []
+        if flatpak_installed_refs(flatpak, "--system"):
+            steps.append(("/usr/bin/pkexec", [flatpak, "update", "--system", "--noninteractive", "-y"],
+                          "sudo flatpak update --system --noninteractive -y"))
+        if flatpak_installed_refs(flatpak, "--user"):
+            steps.append((flatpak, ["update", "--user", "--noninteractive", "-y"],
+                          "flatpak update --user --noninteractive -y"))
+        if not steps:
+            QMessageBox.information(self, self.app_name, "No Flatpak apps are installed.")
+            return
+        if steps[0][0] == "/usr/bin/pkexec" and not shutil.which("pkexec"):
+            QMessageBox.critical(self, self.app_name, "pkexec is required for graphical administrator authentication.")
+            return
+        commands = "\n".join(display for _program, _args, display in steps)
+        password = "\n\nApps installed for all users need your administrator password." if steps[0][0] == "/usr/bin/pkexec" else ""
         answer = QMessageBox.question(
             self,
             "Update Flatpak apps?",
-            "This updates all Flatpak apps and runtimes.\n\n"
-            f"Command: {command}\n\n"
-            "Apps installed for all users may ask for your administrator password.",
+            f"This updates all Flatpak apps and runtimes.\n\nCommand:\n{commands}{password}",
             QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes,
             QMessageBox.StandardButton.Cancel,
         )
         if answer == QMessageBox.StandardButton.Yes:
-            self._run(flatpak, ["update", "--noninteractive", "-y"], "updating-flatpak", command)
+            self.flatpak_steps = steps[1:]
+            program, args, display = steps[0]
+            self._run(program, args, "updating-flatpak", display)
+
+    def _next_flatpak_step(self) -> bool:
+        """After one Flatpak installation is updated: start the next one (True), or there is none left (False)."""
+        if not self.flatpak_steps:
+            return False
+        program, args, display = self.flatpak_steps.pop(0)
+        self._run(program, args, "updating-flatpak", display, clear=False)
+        return True
 
     def check_updates(self) -> None:
         self._run(

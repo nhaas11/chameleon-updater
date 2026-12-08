@@ -1,6 +1,6 @@
 # openSUSE Leap and Tumbleweed Updater
 
-**Updater Version Beta .05**
+**Updater Version Beta .06**
 
 A focused Qt 6 desktop interface for checking and installing updates on openSUSE
 Leap and Tumbleweed. It detects the platform automatically and displays its
@@ -72,9 +72,10 @@ notifier starts again).
 
 zypper doesn't see Flatpak apps, so the updater checks them separately with
 `flatpak remote-ls --updates` (as your user, no password) and shows both counts:
-**System** and **Flatpak**. **Update Flatpak Apps** runs
-`flatpak update --noninteractive -y`; apps installed for all users may ask for
-your administrator password. Notifications include both. Turn it off in
+**System** and **Flatpak**. **Update Flatpak Apps** updates
+apps installed for all users with `sudo flatpak update --system` (through the
+password dialog, one prompt), then your own apps with `flatpak update --user`
+(no password). Notifications include both. Turn it off in
 **Settings › Preferences… › Flatpak**. The button is hidden when Flatpak isn't
 installed.
 
