@@ -1,6 +1,6 @@
 # openSUSE Leap and Tumbleweed Updater
 
-**Updater Version Beta .03**
+**Updater Version Beta .04**
 
 A focused Qt 6 desktop interface for checking and installing updates on openSUSE
 Leap and Tumbleweed. It detects the platform automatically and displays its
@@ -19,6 +19,10 @@ version in the System card.
 - Optional automatic acceptance of package license agreements
 - Prevents the window from closing while an operation is running
 - Warns before interrupting a package operation
+- **Settings › Preferences** can turn off system updates in KDE Discover, so they
+  run only through this app (see below)
+- Optionally runs in the **system tray**, checks for updates on a schedule and
+  shows a notification when updates are available (see below)
 
 ## Install
 
@@ -36,8 +40,50 @@ title changes automatically to **Tumbleweed Updater** or **Leap Updater**.
 
 The installer adds `python3-qt6` if it is not already installed.
 
+The installer also enables `tumbleweed-updater-refresh.timer`, which refreshes
+the repositories every 6 hours so the system tray's checks see new updates.
+
 The installer asks whether to add the updater to the Plasma taskbar. Answer
 **Yes** or **No**. Automatic pinning requires a running KDE Plasma session.
+
+## Preferences: turn off Discover's system updates
+
+KDE Discover installs system updates through PackageKit, and PackageKit often
+conflicts with zypper ("System management is locked", half-finished updates).
+**Settings › Preferences… › Turn off system updates in Discover** (Ctrl+,):
+
+- stops PackageKit and keeps it from starting
+  (`sudo systemctl mask --now packagekit.service`, through the password dialog),
+- hides Discover's update notifications for your user
+  (`~/.config/autostart/org.kde.discover.notifier.desktop` with `Hidden=true`).
+
+Discover can still install Flatpak apps and firmware updates. Other tools that
+use PackageKit stop working too, such as Cockpit's Software Updates page.
+Untick the option to undo both (`systemctl unmask packagekit.service`, and the
+notifier starts again).
+
+## Preferences: system tray and notifications
+
+**Settings › Preferences… › System tray:**
+
+- **Keep running in the system tray**: closing the window keeps the app in the
+  tray; click the icon to open it, or use its menu (Open, Check for Updates,
+  Quit). It checks for updates every 1 to 24 hours (6 by default).
+- **Start in the system tray when I log in**: adds
+  `~/.config/autostart/tumbleweed-updater.desktop` (removed again when you turn
+  it off). The first check runs 90 seconds after login.
+- **Show a notification when updates are available**: once for each new number
+  of updates, not on every check. Clicking it opens the app.
+
+Starting the app from the menu while it runs in the tray brings up that window
+instead of a second copy. The preferences are kept in
+`~/.config/Gumshoe.Tech/openSUSE Updater.conf`.
+
+The check runs as your user, which can't refresh the repositories. So the
+installer also adds a timer that refreshes them every 6 hours as root
+(`tumbleweed-updater-refresh.timer`; it only downloads repository data and
+installs nothing). Without it, checks only see new updates after **Refresh
+Repositories** or another refresh.
 
 ## Editable change log
 

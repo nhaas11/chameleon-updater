@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the openSUSE repositories every 6 hours for openSUSE Updater
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

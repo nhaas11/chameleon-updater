@@ -7,13 +7,15 @@ import html
 import os
 import re
 import shutil
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
 
 try:
-    from PyQt6.QtCore import QProcess, Qt, QTimer
-    from PyQt6.QtGui import QColor, QFont, QIcon, QTextCursor
+    from PyQt6.QtCore import QProcess, QSettings, Qt, QTimer
+    from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+    from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QTextCursor
     from PyQt6.QtWidgets import (
         QApplication,
         QCheckBox,
@@ -27,6 +29,9 @@ try:
         QPlainTextEdit,
         QProgressBar,
         QPushButton,
+        QSpinBox,
+        QSystemTrayIcon,
+        QMenu,
         QVBoxLayout,
         QWidget,
     )
@@ -40,7 +45,7 @@ except ImportError:
 
 
 GENERIC_APP_NAME = "openSUSE Updater"
-VERSION = "Beta .03"
+VERSION = "Beta .04"
 ANSI_ESCAPE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 TABLE_RULE = re.compile(r"^-+(\+-+)+\s*$")       # the ---+----+--- line under a zypper table's header
 
@@ -56,6 +61,127 @@ def count_table_rows(text: str) -> int:
         else:
             in_table = False
     return count
+
+
+# Discover installs system updates through PackageKit, whose daemon takes zypper's lock ("System management is
+# locked"); its update pop-ups come from a notifier started at login.
+PACKAGEKIT_UNIT = "packagekit.service"
+NOTIFIER_AUTOSTART = "org.kde.discover.notifier.desktop"
+OVERRIDE_MARK = "X-openSUSE-Updater-Override=true"
+
+
+def systemctl_path() -> str:
+    return shutil.which("systemctl") or "/usr/bin/systemctl"
+
+
+def packagekit_state() -> str:
+    """'masked' (turned off), 'absent' (no PackageKit) or 'on'."""
+    try:
+        result = subprocess.run([systemctl_path(), "is-enabled", PACKAGEKIT_UNIT],
+                                capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return "absent"
+    state = result.stdout.strip()
+    if state.startswith("masked"):
+        return "masked"
+    if result.returncode != 0 and not state:
+        return "absent"         # "Failed to get unit file state ... No such file"
+    return "on"
+
+
+def notifier_override() -> Path:
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return config / "autostart" / NOTIFIER_AUTOSTART
+
+
+def notifier_hidden() -> bool:
+    path = notifier_override()
+    try:
+        return path.is_file() and "Hidden=true" in path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+
+def set_notifier_hidden(hidden: bool) -> str:
+    """Hide (or bring back) Discover's update notifier for this user; returns what was done."""
+    path = notifier_override()
+    if hidden:
+        if notifier_hidden():
+            return "Discover's update notifications were already hidden."
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("[Desktop Entry]\nHidden=true\n" + OVERRIDE_MARK + "\n", encoding="utf-8")
+        subprocess.run(["pkill", "-u", str(os.getuid()), "-f", "/DiscoverNotifier"], capture_output=True)
+        return "Discover's update notifications are hidden (" + str(path) + ")."
+    try:
+        ours = path.is_file() and OVERRIDE_MARK in path.read_text(encoding="utf-8")
+    except OSError:
+        ours = False
+    if not ours:
+        return "Discover's update notifications weren't hidden by this app; left as they are."
+    path.unlink()
+    for system_file in (Path("/etc/xdg/autostart") / NOTIFIER_AUTOSTART, Path("/usr/etc/xdg/autostart") / NOTIFIER_AUTOSTART):
+        if system_file.is_file():
+            for line in system_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("Exec="):
+                    program, *arguments = line[5:].split()
+                    QProcess.startDetached(program, arguments)
+                    break
+            break
+    return "Discover's update notifications are back."
+
+
+REFRESH_TIMER = "tumbleweed-updater-refresh.timer"     # installed by install.sh: zypper refresh every 6 hours
+AUTOSTART_FILE = "tumbleweed-updater.desktop"
+
+
+def settings() -> QSettings:
+    return QSettings("Gumshoe.Tech", "openSUSE Updater")
+
+
+def setting_bool(key: str, default: bool) -> bool:
+    value = settings().value(key, default)
+    return value if isinstance(value, bool) else str(value).lower() in ("true", "1", "yes")
+
+
+def setting_int(key: str, default: int, low: int, high: int) -> int:
+    try:
+        return max(low, min(high, int(settings().value(key, default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def refresh_timer_enabled() -> bool:
+    try:
+        result = subprocess.run([systemctl_path(), "is-enabled", REFRESH_TIMER], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.stdout.strip() == "enabled"
+
+
+def autostart_path() -> Path:
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return config / "autostart" / AUTOSTART_FILE
+
+
+def set_autostart(enabled: bool) -> None:
+    """Start in the tray at login: a per-user autostart entry (only ever removes the one it wrote)."""
+    path = autostart_path()
+    if enabled:
+        installed = shutil.which("tumbleweed-updater")
+        command = installed if installed else '{} "{}"'.format(sys.executable, Path(__file__).resolve())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "[Desktop Entry]\nType=Application\nName=openSUSE Updater\n"
+            "Comment=Checks for openSUSE updates in the system tray\n"
+            f"Exec={command} --tray\nIcon=tumbleweed-updater\nTerminal=false\n" + OVERRIDE_MARK + "\n",
+            encoding="utf-8",
+        )
+    else:
+        try:
+            if path.is_file() and OVERRIDE_MARK in path.read_text(encoding="utf-8"):
+                path.unlink()
+        except OSError:
+            pass
 
 
 def stale_repositories(text: str) -> list[str]:
@@ -92,27 +218,207 @@ def detect_platform(os_info: dict[str, str]) -> tuple[str, str, str, str]:
     return "unsupported", GENERIC_APP_NAME, os_info.get("NAME", "Unknown Linux system"), version
 
 
+class PreferencesDialog(QDialog):
+    def __init__(self, parent: QWidget, discover_off: bool, packagekit_present: bool) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Preferences")
+        self.setMinimumWidth(560)
+        layout = QVBoxLayout(self)
+        heading = QLabel("Discover")
+        heading.setObjectName("SectionLabel")
+        layout.addWidget(heading)
+        self.discover_checkbox = QCheckBox("Turn off system updates in Discover (update with this app only)")
+        self.discover_checkbox.setChecked(discover_off)
+        layout.addWidget(self.discover_checkbox)
+        if packagekit_present:
+            text = (
+                "Discover installs system updates through PackageKit, which often conflicts with zypper "
+                "(\"System management is locked\", half-finished updates). This stops PackageKit and keeps it "
+                "from starting, and hides Discover's update notifications. Discover can still install "
+                "Flatpak apps and firmware updates.\n\n"
+                "Other tools that use PackageKit stop working too, such as Cockpit's Software Updates page. "
+                "Turn this off again to bring Discover's system updates back. Changing it asks for your "
+                "administrator password."
+            )
+        else:
+            text = "PackageKit isn't installed, so Discover can't install system updates anyway."
+            self.discover_checkbox.setEnabled(False)
+        explanation = QLabel(text)
+        explanation.setWordWrap(True)
+        explanation.setObjectName("Muted")
+        layout.addWidget(explanation)
+
+        tray_heading = QLabel("System tray")
+        tray_heading.setObjectName("SectionLabel")
+        layout.addSpacing(12)
+        layout.addWidget(tray_heading)
+        self.tray_checkbox = QCheckBox("Keep running in the system tray and check for updates there")
+        self.tray_checkbox.setChecked(setting_bool("tray/enabled", False))
+        self.autostart_checkbox = QCheckBox("Start in the system tray when I log in")
+        self.autostart_checkbox.setChecked(setting_bool("tray/autostart", False))
+        self.notify_checkbox = QCheckBox("Show a notification when updates are available")
+        self.notify_checkbox.setChecked(setting_bool("tray/notify", True))
+        interval_row = QHBoxLayout()
+        interval_row.addWidget(QLabel("Check for updates every"))
+        self.interval_spin = QSpinBox()
+        self.interval_spin.setRange(1, 24)
+        self.interval_spin.setSuffix(" hours")
+        self.interval_spin.setValue(setting_int("tray/interval_hours", 6, 1, 24))
+        interval_row.addWidget(self.interval_spin)
+        interval_row.addStretch()
+        layout.addWidget(self.tray_checkbox)
+        layout.addWidget(self.autostart_checkbox)
+        layout.addWidget(self.notify_checkbox)
+        layout.addLayout(interval_row)
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            tray_text = "This desktop has no system tray."
+            for widget in (self.tray_checkbox, self.autostart_checkbox, self.notify_checkbox, self.interval_spin):
+                widget.setEnabled(False)
+        else:
+            tray_text = "Closing the window keeps the app in the tray; quit it from the tray icon's menu."
+            if refresh_timer_enabled():
+                tray_text += " The repositories are refreshed every 6 hours by the timer installed with the app."
+            else:
+                tray_text += (" The repositories aren't refreshed automatically (the timer from install.sh isn't "
+                              "enabled), so checks may miss new updates until you press Refresh Repositories.")
+        tray_explanation = QLabel(tray_text)
+        tray_explanation.setWordWrap(True)
+        tray_explanation.setObjectName("Muted")
+        layout.addWidget(tray_explanation)
+
+        def follow_tray(on: bool) -> None:
+            for widget in (self.autostart_checkbox, self.notify_checkbox, self.interval_spin):
+                widget.setEnabled(on and QSystemTrayIcon.isSystemTrayAvailable())
+        self.tray_checkbox.toggled.connect(follow_tray)
+        follow_tray(self.tray_checkbox.isChecked())
+        layout.addStretch()
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
 class UpdaterWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.process: QProcess | None = None
         self.action_name = ""
         self.pending_upgrade = False
+        self.after_success = None       # called once when the running command succeeds
+        self.updates_available: bool | None = None   # from the last check; None = not known
+        self.tray: QSystemTrayIcon | None = None
+        self.quitting = False
+        self.told_about_tray = False
+        self.last_notified_count = 0
+        self.check_timer = QTimer(self)
+        self.check_timer.timeout.connect(self.background_check)
         self.os_info = read_os_release()
         self.platform, self.app_name, self.system_name, self.system_version = detect_platform(self.os_info)
 
         self.setWindowTitle(f"{self.app_name} {VERSION}")
         self.setMinimumSize(820, 600)
         icon = Path(__file__).with_name("tumbleweed-updater.svg")
-        if icon.exists():
-            self.setWindowIcon(QIcon(str(icon)))
+        self.app_icon = QIcon(str(icon)) if icon.exists() else QIcon.fromTheme("system-software-update")
+        self.setWindowIcon(self.app_icon)
 
         self._build_ui()
         self._apply_style()
         self._check_platform()
-        QTimer.singleShot(350, self.check_updates)
+        self.apply_tray_settings()
+
+    # ------------------------------------------------------------------ system tray
+
+    def tray_wanted(self) -> bool:
+        return setting_bool("tray/enabled", False) and QSystemTrayIcon.isSystemTrayAvailable()
+
+    def apply_tray_settings(self) -> None:
+        """Create or remove the tray icon and the periodic check, as the preferences say."""
+        app = QApplication.instance()
+        if self.tray_wanted():
+            if self.tray is None:
+                self.tray = QSystemTrayIcon(self.app_icon, self)
+                menu = QMenu(self)
+                menu.addAction("Open " + self.app_name, self.bring_to_front)
+                menu.addAction("Check for Updates", self.background_check)
+                menu.addSeparator()
+                menu.addAction("Quit", self.quit_app)
+                self.tray.setContextMenu(menu)
+                self.tray.activated.connect(self._tray_activated)
+                self.tray.messageClicked.connect(self.bring_to_front)
+                self._update_tray_tooltip()
+                self.tray.show()
+            self.check_timer.start(setting_int("tray/interval_hours", 6, 1, 24) * 3600 * 1000)
+            if app:
+                app.setQuitOnLastWindowClosed(False)
+        else:
+            self.check_timer.stop()
+            if self.tray is not None:
+                self.tray.hide()
+                self.tray.deleteLater()
+                self.tray = None
+            if app:
+                app.setQuitOnLastWindowClosed(True)
+        set_autostart(self.tray_wanted() and setting_bool("tray/autostart", False))
+
+    def _tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            if self.isVisible() and not self.isMinimized():
+                self.hide()
+            else:
+                self.bring_to_front()
+
+    def _update_tray_tooltip(self) -> None:
+        if not self.tray:
+            return
+        if self.updates_available is True:
+            text = self.upgrade_button.text().replace("Install Updates", "Updates available")
+        elif self.updates_available is False:
+            text = "The system is up to date"
+        else:
+            text = "Updates not checked yet"
+        self.tray.setToolTip(f"{self.app_name}: {text}")
+
+    def bring_to_front(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def background_check(self) -> None:
+        if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
+            return                          # something is running; the next timer round checks again
+        self.check_updates()
+
+    def _notify(self, count: int) -> None:
+        """A desktop notification for new updates: once per count, not on every check."""
+        if count == 0:
+            self.last_notified_count = 0
+            return
+        if not self.tray or not setting_bool("tray/notify", True) or count == self.last_notified_count:
+            return
+        if self.isVisible() and self.isActiveWindow():
+            return                          # the window shows it already
+        self.last_notified_count = count
+        word = "update is" if count == 1 else "updates are"
+        self.tray.showMessage("Updates available", f"{count} {word} available. Click to open {self.app_name}.",
+                              self.app_icon, 15000)
+
+    def quit_app(self) -> None:
+        if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
+            self.bring_to_front()
+            QMessageBox.information(self, self.app_name, "An update operation is still running. Wait until it has finished.")
+            return
+        self.quitting = True
+        QApplication.instance().quit()
+
+    def _build_menu(self) -> None:
+        settings_menu = self.menuBar().addMenu("&Settings")
+        preferences = QAction("&Preferences…", self)
+        preferences.setShortcut(QKeySequence.StandardKey.Preferences)
+        preferences.triggered.connect(self.show_preferences)
+        settings_menu.addAction(preferences)
 
     def _build_ui(self) -> None:
+        self._build_menu()
         root = QWidget()
         layout = QVBoxLayout(root)
         layout.setContentsMargins(28, 24, 28, 24)
@@ -240,6 +546,9 @@ class UpdaterWindow(QMainWindow):
                 background: #0d9488; border-color: #14b8a6; font-weight: 700;
             }
             QPushButton#PrimaryButton:hover { background: #0f766e; }
+            QPushButton#PrimaryButton:disabled {
+                background: #1f2937; border-color: #374151; color: #6b7280; font-weight: 400;
+            }
             QPlainTextEdit {
                 background: #030712; border: 1px solid #374151; border-radius: 8px;
                 padding: 10px; color: #d1fae5; selection-background-color: #0f766e;
@@ -247,6 +556,10 @@ class UpdaterWindow(QMainWindow):
             QProgressBar { border: 0; background: #1f2937; height: 5px; }
             QProgressBar::chunk { background: #14b8a6; }
             QCheckBox { color: #d1d5db; spacing: 8px; }
+            QMenuBar { background: #111827; color: #e5e7eb; }
+            QMenuBar::item:selected, QMenu::item:selected { background: #374151; }
+            QMenu { background: #1f2937; color: #e5e7eb; border: 1px solid #374151; }
+            QDialog { background: #111827; }
             """
         )
 
@@ -282,7 +595,23 @@ class UpdaterWindow(QMainWindow):
     def _set_buttons(self, enabled: bool) -> None:
         self.check_button.setEnabled(enabled)
         self.refresh_button.setEnabled(enabled)
-        self.upgrade_button.setEnabled(enabled and self.platform in {"leap", "tumbleweed"})
+        self.upgrade_button.setEnabled(
+            enabled and self.platform in {"leap", "tumbleweed"} and self.updates_available is not False
+        )
+
+    def _show_update_state(self, count: int | None, stale: bool) -> None:
+        """The Install button after a check: no updates (greyed out) or how many there are."""
+        if count is None or stale:
+            self.updates_available = None          # unknown, or the list may miss updates: leave it usable
+            self.upgrade_button.setText("Install Updates")
+        elif count == 0:
+            self.updates_available = False
+            self.upgrade_button.setText("No Updates Available")
+        else:
+            self.updates_available = True
+            self.upgrade_button.setText(f"Install Updates ({count})")
+        self._update_tray_tooltip()
+        self._set_buttons(not (self.process and self.process.state() != QProcess.ProcessState.NotRunning))
 
     def _run(self, program: str, arguments: list[str], action: str, display_command: str) -> None:
         if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
@@ -333,6 +662,9 @@ class UpdaterWindow(QMainWindow):
                         "Press Refresh Repositories to update them; the check runs again afterwards.\n"
                     )
                 self.update_count_label.setText(f"<b>Updates</b><br>{shown}")
+                self._show_update_state(count, bool(stale))
+                if not stale:
+                    self._notify(count)
                 self.last_check_label.setText(f"<b>Last checked</b><br>{now}")
                 if self.platform == "tumbleweed" and count:
                     self._append(
@@ -343,15 +675,59 @@ class UpdaterWindow(QMainWindow):
                 self._append("A system reboot is recommended to finish applying updates.\n")
             elif exit_code == 103:
                 self._append("Some running applications or services should be restarted.\n")
+            if self.after_success:
+                callback, self.after_success = self.after_success, None
+                callback()
             if self.action_name in ("refreshing", "upgrading"):
                 self.process = None
                 QTimer.singleShot(0, self._check_after_change)
                 return
         else:
+            self.after_success = None
+            if self.action_name == "checking":
+                self._show_update_state(None, False)     # the check failed: don't claim there are no updates
             self.status_badge.setText("ATTENTION")
             self.status_badge.setStyleSheet("background:#7f1d1d;color:#fecaca;")
             self._append(f"\nCommand ended with exit code {exit_code}. Review the details above.\n")
         self.process = None
+
+    def show_preferences(self) -> None:
+        if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(self, self.app_name, "Wait until the running operation has finished.")
+            return
+        state = packagekit_state()
+        discover_off = state == "masked"
+        dialog = PreferencesDialog(self, discover_off, state != "absent")
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        store = settings()
+        store.setValue("tray/enabled", dialog.tray_checkbox.isChecked())
+        store.setValue("tray/autostart", dialog.autostart_checkbox.isChecked())
+        store.setValue("tray/notify", dialog.notify_checkbox.isChecked())
+        store.setValue("tray/interval_hours", dialog.interval_spin.value())
+        store.sync()
+        self.apply_tray_settings()
+        want_off = dialog.discover_checkbox.isChecked()
+        if want_off == discover_off:
+            if want_off and not notifier_hidden():      # PackageKit off already; make sure the pop-ups are too
+                self._append(set_notifier_hidden(True) + "\n")
+            return
+        if not shutil.which("pkexec"):
+            QMessageBox.critical(self, self.app_name, "pkexec is required for graphical administrator authentication.")
+            return
+        if want_off:
+            args = [systemctl_path(), "mask", "--now", PACKAGEKIT_UNIT]
+            shown = f"sudo systemctl mask --now {PACKAGEKIT_UNIT}"
+            label = "turning off Discover updates"
+        else:
+            args = [systemctl_path(), "unmask", PACKAGEKIT_UNIT]
+            shown = f"sudo systemctl unmask {PACKAGEKIT_UNIT}"
+            label = "turning on Discover updates"
+        self.after_success = lambda: self._append(
+            set_notifier_hidden(want_off) + "\n"
+            + ("Discover's system updates are off: update with this app.\n" if want_off
+               else "Discover's system updates are on again.\n"))
+        self._run("/usr/bin/pkexec", args, label, shown)
 
     def _check_after_change(self) -> None:
         """After a refresh or an upgrade: check again, keeping the previous output above the new check's."""
@@ -458,6 +834,17 @@ class UpdaterWindow(QMainWindow):
         QMessageBox.information(self, self.app_name, "The external CHANGELOG.txt file could not be found.")
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        if self.quitting:
+            event.accept()
+            return
+        if self.tray:                   # keep running in the tray, also while an operation runs
+            event.ignore()
+            self.hide()
+            if not self.told_about_tray:
+                self.told_about_tray = True
+                self.tray.showMessage(self.app_name, "Still running in the system tray. Quit it from the tray icon's menu.",
+                                      self.app_icon, 5000)
+            return
         if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
             QMessageBox.information(self, self.app_name, "An update operation is still running. Cancel it before closing.")
             event.ignore()
@@ -469,8 +856,38 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(GENERIC_APP_NAME)
     app.setOrganizationName("Gumshoe.Tech")
+    start_in_tray = "--tray" in sys.argv[1:]
+
+    # One copy per user: a second start (from the menu) brings up the running one, e.g. the one in the tray.
+    server_name = f"tumbleweed-updater-{os.getuid()}"
+    other = QLocalSocket()
+    other.connectToServer(server_name)
+    if other.waitForConnected(500):
+        if not start_in_tray:
+            other.write(b"show\n")
+            other.waitForBytesWritten(500)
+        other.disconnectFromServer()
+        return 0
+    QLocalServer.removeServer(server_name)      # left over from a copy that crashed
+    server = QLocalServer()
+    server.listen(server_name)
+
     window = UpdaterWindow()
-    window.show()
+
+    def other_copy_started() -> None:
+        connection = server.nextPendingConnection()
+        if connection:
+            connection.disconnected.connect(connection.deleteLater)
+            window.bring_to_front()
+    server.newConnection.connect(other_copy_started)
+
+    if start_in_tray:
+        if not window.tray_wanted():
+            return 0                    # the tray was turned off since this autostart entry was written
+        QTimer.singleShot(90 * 1000, window.background_check)     # at login: give the network a moment
+    else:
+        window.show()
+        QTimer.singleShot(350, window.check_updates)
     return app.exec()
 
 

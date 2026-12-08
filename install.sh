@@ -36,6 +36,19 @@ sudo install -Dm755 "$launcher_file" /usr/bin/tumbleweed-updater
 
 command -v update-desktop-database >/dev/null 2>&1 && sudo update-desktop-database /usr/share/applications || true
 
+# Refresh the repositories every 6 hours, so the system tray's checks (run as the user, who can't refresh)
+# see current updates. It only downloads repository metadata; it installs nothing.
+sudo install -Dm644 "$app_dir/tumbleweed-updater-refresh.service" /etc/systemd/system/tumbleweed-updater-refresh.service
+sudo install -Dm644 "$app_dir/tumbleweed-updater-refresh.timer" /etc/systemd/system/tumbleweed-updater-refresh.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now tumbleweed-updater-refresh.timer
+echo "Enabled the repository refresh timer (every 6 hours)."
+
+# A copy already running in the system tray keeps the old version until it is restarted
+if pgrep -u "$(id -u)" -f '/usr/libexec/tumbleweed-updater/tumbleweed_updater.py' >/dev/null 2>&1; then
+    echo "openSUSE Updater is running (in the system tray?): quit it from the tray icon and start it again to use this version."
+fi
+
 pin_to_plasma_taskbar() {
     local qdbus_command=""
     local plasma_script=""

@@ -1,0 +1,13 @@
+[Unit]
+Description=Refresh the openSUSE repositories for openSUSE Updater
+Documentation=https://github.com/nhaas11/leap-tumbleweed-updater
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Only downloads the repository metadata, so the updater's check (run as the user) sees current updates.
+# It installs nothing. If zypper is busy (an update is running), it fails and the next run tries again.
+ExecStart=/usr/bin/zypper --non-interactive --quiet refresh
+Nice=10
+IOSchedulingClass=idle

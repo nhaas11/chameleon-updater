@@ -1,6 +1,24 @@
 openSUSE Updater Change Log
 ===========================
 
+Beta .04
+--------
+- Added a Settings menu with Preferences (Ctrl+,).
+- Preferences can turn off system updates in KDE Discover: PackageKit is
+  stopped and masked, and Discover's update notifications are hidden, so
+  updates run only through this app. Unticking it undoes both.
+- The Install button shows the result of the check: "No Updates Available"
+  (greyed out) when there is nothing to install, "Install Updates (N)" when
+  there is. It stays usable when the check failed or the repositories are out
+  of date. It is also greyed out (no longer green) while an operation runs.
+- System tray (Preferences): keep running in the tray, check every 1-24
+  hours, start in the tray at login, and show a notification when updates
+  are available. Closing the window keeps it in the tray; Quit is in the tray
+  icon's menu. Starting the app again brings up the running copy.
+- The installer adds a timer that refreshes the repositories every 6 hours
+  (tumbleweed-updater-refresh.timer), so the tray's checks see new updates.
+  The uninstaller removes it.
+
 Beta .03
 --------
 - Fixed the installer: added the missing tumbleweed-updater.desktop menu entry,
