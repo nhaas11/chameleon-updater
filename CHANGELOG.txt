@@ -1,6 +1,13 @@
 openSUSE Updater Change Log
 ===========================
 
+Beta .08
+--------
+- The repository refresh timer waits up to 10 minutes when zypper is busy
+  (an update or a package install running) instead of failing right away.
+- Also available as the package geeko-tweaks-updater from Geeko Tweaks
+  (everyday system settings for openSUSE).
+
 Beta .07
 --------
 - Fixed "Automatically accept package license agreements": the option was put

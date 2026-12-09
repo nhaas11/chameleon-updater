@@ -7,7 +7,9 @@ After=network-online.target
 [Service]
 Type=oneshot
 # Only downloads the repository metadata, so the updater's check (run as the user) sees current updates.
-# It installs nothing. If zypper is busy (an update is running), it fails and the next run tries again.
+# It installs nothing. If zypper is busy (an update or package install is running), it waits up to 10 minutes
+# for it to finish instead of failing; after that the next run tries again.
+Environment=ZYPP_LOCK_TIMEOUT=600
 ExecStart=/usr/bin/zypper --non-interactive --quiet refresh
 Nice=10
 IOSchedulingClass=idle

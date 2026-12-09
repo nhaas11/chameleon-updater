@@ -1,6 +1,6 @@
 # openSUSE Leap and Tumbleweed Updater
 
-**Updater Version Beta .07**
+**Updater Version Beta .08**
 
 A focused Qt 6 desktop interface for checking and installing updates on openSUSE
 Leap and Tumbleweed. It detects the platform automatically and displays its

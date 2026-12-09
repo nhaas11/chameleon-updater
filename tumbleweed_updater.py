@@ -46,7 +46,7 @@ except ImportError:
 
 
 GENERIC_APP_NAME = "openSUSE Updater"
-VERSION = "Beta .07"
+VERSION = "Beta .08"
 ANSI_ESCAPE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 TABLE_RULE = re.compile(r"^-+(\+-+)+\s*$")       # the ---+----+--- line under a zypper table's header
 
