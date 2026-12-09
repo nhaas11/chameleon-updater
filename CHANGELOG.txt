@@ -1,6 +1,15 @@
 Chameleon Updater Change Log
 ============================
 
+Beta .10
+--------
+- Preferences: new option "Open apps from Flathub first in Discover". It makes
+  Flathub Discover's default source, so Discover installs the Flathub version
+  of an app, which works while PackageKit is turned off. Same as Discover's
+  own "Make default" button; no password needed.
+- The Discover option's explanation now says that, with PackageKit off,
+  Discover can't install apps from the openSUSE repositories.
+
 Beta .09
 --------
 - Renamed from openSUSE Updater to Chameleon Updater, part of Chameleon

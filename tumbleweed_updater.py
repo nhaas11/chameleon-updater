@@ -46,7 +46,7 @@ except ImportError:
 
 
 GENERIC_APP_NAME = "Chameleon Updater"
-VERSION = "Beta .09"
+VERSION = "Beta .10"
 ANSI_ESCAPE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 TABLE_RULE = re.compile(r"^-+(\+-+)+\s*$")       # the ---+----+--- line under a zypper table's header
 
@@ -129,6 +129,47 @@ def set_notifier_hidden(hidden: bool) -> str:
                     break
             break
     return "Discover's update notifications are back."
+
+
+# Discover's default source for apps: the "Make default" button in its Settings writes this key
+DISCOVER_RC = "discoverrc"
+DISCOVER_DEFAULT = ("ResourcesModel", "currentApplicationBackend")
+FLATPAK_BACKEND = "flatpak-backend"
+
+
+def discover_flatpak_available() -> bool:
+    """Discover with its Flatpak backend, Flatpak, and KDE's config tools are all installed."""
+    if not (shutil.which("kwriteconfig6") and shutil.which("kreadconfig6") and flatpak_path()):
+        return False
+    return any(Path(d, "flatpak-backend.so").is_file()
+               for d in ("/usr/lib64/qt6/plugins/discover", "/usr/lib/qt6/plugins/discover",
+                         "/usr/lib/x86_64-linux-gnu/qt6/plugins/discover"))
+
+
+def discover_prefers_flatpak() -> bool:
+    if not shutil.which("kreadconfig6"):
+        return False
+    group, key = DISCOVER_DEFAULT
+    try:
+        result = subprocess.run(["kreadconfig6", "--file", DISCOVER_RC, "--group", group, "--key", key],
+                                capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.stdout.strip() == FLATPAK_BACKEND
+
+
+def set_discover_prefers_flatpak(prefer: bool) -> str:
+    """Make Flathub Discover's default source for apps, or hand the choice back to Discover."""
+    group, key = DISCOVER_DEFAULT
+    args = ["kwriteconfig6", "--file", DISCOVER_RC, "--group", group, "--key", key]
+    args += [FLATPAK_BACKEND] if prefer else ["--delete"]
+    try:
+        subprocess.run(args, capture_output=True, timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"Couldn't change Discover's default source: {error}"
+    restart = " Close and reopen Discover if it's open."
+    return ("Discover now opens apps from Flathub first." if prefer
+            else "Discover chooses the source for apps again.") + restart
 
 
 REFRESH_TIMER = "tumbleweed-updater-refresh.timer"     # installed by install.sh: zypper refresh every 6 hours
@@ -284,7 +325,8 @@ def detect_platform(os_info: dict[str, str]) -> tuple[str, str, str, str]:
 
 
 class PreferencesDialog(QDialog):
-    def __init__(self, parent: QWidget, discover_off: bool, packagekit_present: bool) -> None:
+    def __init__(self, parent: QWidget, discover_off: bool, packagekit_present: bool,
+                 flatpak_first: bool, flatpak_first_available: bool) -> None:
         super().__init__(parent)
         self.setWindowTitle("Preferences")
         self.setMinimumWidth(560)
@@ -300,7 +342,8 @@ class PreferencesDialog(QDialog):
                 "Discover installs system updates through PackageKit, which often conflicts with zypper "
                 "(\"System management is locked\", half-finished updates). This stops PackageKit and keeps it "
                 "from starting, and hides Discover's update notifications. Discover can still install "
-                "Flatpak apps and firmware updates.\n\n"
+                "Flatpak apps (from Flathub) and firmware updates, but not apps from the openSUSE "
+                "repositories: install those with zypper, or turn on Flathub first below.\n\n"
                 "Other tools that use PackageKit stop working too, such as Cockpit's Software Updates page. "
                 "Turn this off again to bring Discover's system updates back. Changing it asks for your "
                 "administrator password."
@@ -312,6 +355,22 @@ class PreferencesDialog(QDialog):
         explanation.setWordWrap(True)
         explanation.setObjectName("Muted")
         layout.addWidget(explanation)
+        self.flathub_checkbox = QCheckBox("Open apps from Flathub first in Discover")
+        self.flathub_checkbox.setChecked(flatpak_first)
+        layout.addSpacing(6)
+        layout.addWidget(self.flathub_checkbox)
+        if flatpak_first_available:
+            flathub_text = ("When an app is available from both Flathub and openSUSE, Discover shows and installs "
+                            "the Flathub version, which works even with PackageKit turned off. The other source "
+                            "stays available on the app's page. This is Discover's own \"Make default\" setting; "
+                            "it needs no password.")
+        else:
+            flathub_text = "Needs Discover with Flatpak support (discover6-backend-flatpak) and Flatpak."
+            self.flathub_checkbox.setEnabled(False)
+        flathub_explanation = QLabel(flathub_text)
+        flathub_explanation.setWordWrap(True)
+        flathub_explanation.setObjectName("Muted")
+        layout.addWidget(flathub_explanation)
 
         flatpak_heading = QLabel("Flatpak")
         flatpak_heading.setObjectName("SectionLabel")
@@ -839,7 +898,9 @@ class UpdaterWindow(QMainWindow):
             return
         state = packagekit_state()
         discover_off = state == "masked"
-        dialog = PreferencesDialog(self, discover_off, state != "absent")
+        flatpak_first = discover_prefers_flatpak()
+        dialog = PreferencesDialog(self, discover_off, state != "absent", flatpak_first,
+                                   discover_flatpak_available())
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         store = settings()
@@ -854,6 +915,8 @@ class UpdaterWindow(QMainWindow):
             self._finish_check()
         else:
             self._set_buttons(True)
+        if dialog.flathub_checkbox.isEnabled() and dialog.flathub_checkbox.isChecked() != flatpak_first:
+            self._append(set_discover_prefers_flatpak(dialog.flathub_checkbox.isChecked()) + "\n")
         want_off = dialog.discover_checkbox.isChecked()
         if want_off == discover_off:
             if want_off and not notifier_hidden():      # PackageKit off already; make sure the pop-ups are too

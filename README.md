@@ -1,6 +1,6 @@
 # Chameleon Updater
 
-**Updater Version Beta .09**
+**Updater Version Beta .10**
 
 Part of [Chameleon Tweaks](https://github.com/nhaas11/chameleon-tweaks):
 everyday system settings for openSUSE.
@@ -69,10 +69,19 @@ conflicts with zypper ("System management is locked", half-finished updates).
 - hides Discover's update notifications for your user
   (`~/.config/autostart/org.kde.discover.notifier.desktop` with `Hidden=true`).
 
-Discover can still install Flatpak apps and firmware updates. Other tools that
-use PackageKit stop working too, such as Cockpit's Software Updates page.
-Untick the option to undo both (`systemctl unmask packagekit.service`, and the
-notifier starts again).
+Discover can still install Flatpak apps (from Flathub) and firmware updates,
+but not apps from the openSUSE repositories: install those with zypper. Other
+tools that use PackageKit stop working too, such as Cockpit's Software Updates
+page. Untick the option to undo both (`systemctl unmask packagekit.service`, and
+the notifier starts again).
+
+**Open apps from Flathub first in Discover** makes Flathub Discover's default
+source: when an app is in both Flathub and the openSUSE repositories, Discover
+shows and installs the Flathub version, which works with PackageKit turned off.
+The other source stays on the app's page. It's the same setting as the
+"Make default" button in Discover's Settings (`currentApplicationBackend` in
+`~/.config/discoverrc`, written with `kwriteconfig6`), needs no password, and
+unticking it lets Discover choose again. Reopen Discover after changing it.
 
 ## Flatpak apps
 
