@@ -1,5 +1,5 @@
 [Unit]
-Description=Refresh the openSUSE repositories every 6 hours for openSUSE Updater
+Description=Refresh the openSUSE repositories every 6 hours for Chameleon Updater
 
 [Timer]
 OnBootSec=10min

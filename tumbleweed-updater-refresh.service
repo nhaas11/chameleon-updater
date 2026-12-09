@@ -1,6 +1,6 @@
 [Unit]
-Description=Refresh the openSUSE repositories for openSUSE Updater
-Documentation=https://github.com/nhaas11/leap-tumbleweed-updater
+Description=Refresh the openSUSE repositories for Chameleon Updater
+Documentation=https://github.com/nhaas11/chameleon-updater
 Wants=network-online.target
 After=network-online.target
 

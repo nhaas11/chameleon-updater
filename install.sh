@@ -20,17 +20,17 @@ running_pids() { pgrep -u "$(id -u)" -f '/usr/libexec/tumbleweed-updater/tumblew
 was_running=false
 if [[ -n "$(running_pids)" ]]; then
     was_running=true
-    echo "Closing the running openSUSE Updater..."
+    echo "Closing the running Chameleon Updater..."
     quit_status=0
     QT_QPA_PLATFORM=offscreen python3 "$app_dir/tumbleweed_updater.py" --quit || quit_status=$?
     if [[ $quit_status -eq 2 ]]; then
-        echo "openSUSE Updater is installing updates. Let it finish, then run this installer again."
+        echo "Chameleon Updater is installing updates. Let it finish, then run this installer again."
         exit 1
     fi
     # Versions before Beta .05 don't answer: close them, unless they are running zypper or flatpak
     for pid in $(running_pids); do
         if pgrep -P "$pid" >/dev/null 2>&1; then
-            echo "openSUSE Updater is running a command (process $pid). Let it finish, then run this installer again."
+            echo "Chameleon Updater is running a command (process $pid). Let it finish, then run this installer again."
             exit 1
         fi
         kill "$pid" 2>/dev/null || true
@@ -40,12 +40,12 @@ if [[ -n "$(running_pids)" ]]; then
         sleep 0.1
     done
     if [[ -n "$(running_pids)" ]]; then
-        echo "openSUSE Updater didn't close. Quit it from its tray icon, then run this installer again."
+        echo "Chameleon Updater didn't close. Quit it from its tray icon, then run this installer again."
         exit 1
     fi
 fi
 
-echo "Installing openSUSE Updater..."
+echo "Installing Chameleon Updater..."
 sudo install -Dm755 "$app_dir/tumbleweed_updater.py" /usr/libexec/tumbleweed-updater/tumbleweed_updater.py
 sudo install -Dm644 "$app_dir/tumbleweed-updater.svg" /usr/libexec/tumbleweed-updater/tumbleweed-updater.svg
 sudo install -Dm644 "$app_dir/tumbleweed-updater.svg" /usr/share/icons/hicolor/scalable/apps/tumbleweed-updater.svg
@@ -123,12 +123,12 @@ JAVASCRIPT
         echo "No Plasma Task Manager widget was found. Pin the app manually from the application menu."
         return 1
     fi
-    echo "Added openSUSE Updater to the Plasma taskbar."
+    echo "Added Chameleon Updater to the Plasma taskbar."
 }
 
 if [[ -t 0 ]]; then
     while true; do
-        read -r -p "Would you like to add openSUSE Updater to the taskbar? (Yes/No): " taskbar_answer
+        read -r -p "Would you like to add Chameleon Updater to the taskbar? (Yes/No): " taskbar_answer
         case "${taskbar_answer,,}" in
             yes|y)
                 pin_to_plasma_taskbar || true
@@ -157,11 +157,11 @@ fi
 if [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]]; then
     if [[ "$tray_on" == true ]]; then
         setsid -f /usr/bin/tumbleweed-updater --tray --restart >/dev/null 2>&1 < /dev/null
-        echo "Started openSUSE Updater in the system tray."
+        echo "Started Chameleon Updater in the system tray."
     elif [[ "$was_running" == true ]]; then
         setsid -f /usr/bin/tumbleweed-updater --restart >/dev/null 2>&1 < /dev/null
-        echo "Started the new version of openSUSE Updater again."
+        echo "Started the new version of Chameleon Updater again."
     fi
 fi
 
-echo "Installed. Open your application menu and search for openSUSE Updater."
+echo "Installed. Open your application menu and search for Chameleon Updater."

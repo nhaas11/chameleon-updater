@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "Removing Tumbleweed Updater..."
+echo "Removing Chameleon Updater..."
 
 # A copy running in the system tray, and its start at login (only the entry the app wrote itself)
 pkill -u "$(id -u)" -f '/usr/libexec/tumbleweed-updater/tumbleweed_updater.py' 2>/dev/null || true
@@ -22,4 +22,4 @@ sudo rm -f /usr/share/applications/tumbleweed-updater.desktop
 sudo rm -f /usr/share/icons/hicolor/scalable/apps/tumbleweed-updater.svg
 sudo rm -rf /usr/libexec/tumbleweed-updater
 command -v update-desktop-database >/dev/null 2>&1 && sudo update-desktop-database /usr/share/applications || true
-echo "Tumbleweed Updater was removed."
+echo "Chameleon Updater was removed."

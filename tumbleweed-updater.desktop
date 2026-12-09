@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=openSUSE Updater
+Name=Chameleon Updater
 GenericName=System Updater
-Comment=Check for and install openSUSE Leap and Tumbleweed updates
+Comment=Check for and install updates on openSUSE Tumbleweed and Leap
 Exec=tumbleweed-updater
 Icon=tumbleweed-updater
 Terminal=false

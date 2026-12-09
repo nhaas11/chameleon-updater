@@ -45,8 +45,8 @@ except ImportError:
     raise SystemExit(1)
 
 
-GENERIC_APP_NAME = "openSUSE Updater"
-VERSION = "Beta .08"
+GENERIC_APP_NAME = "Chameleon Updater"
+VERSION = "Beta .09"
 ANSI_ESCAPE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 TABLE_RULE = re.compile(r"^-+(\+-+)+\s*$")       # the ---+----+--- line under a zypper table's header
 
@@ -136,6 +136,7 @@ AUTOSTART_FILE = "tumbleweed-updater.desktop"
 
 
 def settings() -> QSettings:
+    # The file keeps its earlier name, so settings carry over from before the rename to Chameleon Updater
     return QSettings("Gumshoe.Tech", "openSUSE Updater")
 
 
@@ -172,7 +173,7 @@ def set_autostart(enabled: bool) -> None:
         command = installed if installed else '{} "{}"'.format(sys.executable, Path(__file__).resolve())
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
-            "[Desktop Entry]\nType=Application\nName=openSUSE Updater\n"
+            "[Desktop Entry]\nType=Application\nName=Chameleon Updater\n"
             "Comment=Checks for openSUSE updates in the system tray\n"
             f"Exec={command} --tray\nIcon=tumbleweed-updater\nTerminal=false\n" + OVERRIDE_MARK + "\n",
             encoding="utf-8",
@@ -276,9 +277,9 @@ def detect_platform(os_info: dict[str, str]) -> tuple[str, str, str, str]:
     if "micro" in searchable:
         return "unsupported", GENERIC_APP_NAME, os_info.get("PRETTY_NAME") or os_info.get("NAME", "openSUSE"), version
     if "tumbleweed" in searchable:
-        return "tumbleweed", "Tumbleweed Updater", "openSUSE Tumbleweed", version
+        return "tumbleweed", GENERIC_APP_NAME, "openSUSE Tumbleweed", version
     if "leap" in searchable:
-        return "leap", "Leap Updater", "openSUSE Leap", version
+        return "leap", GENERIC_APP_NAME, "openSUSE Leap", version
     return "unsupported", GENERIC_APP_NAME, os_info.get("NAME", "Unknown Linux system"), version
 
 

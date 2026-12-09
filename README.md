@@ -1,6 +1,9 @@
-# openSUSE Leap and Tumbleweed Updater
+# Chameleon Updater
 
-**Updater Version Beta .08**
+**Updater Version Beta .09**
+
+Part of [Chameleon Tweaks](https://github.com/nhaas11/chameleon-tweaks):
+everyday system settings for openSUSE.
 
 A focused Qt 6 desktop interface for checking and installing updates on openSUSE
 Leap and Tumbleweed. It detects the platform automatically and displays its
@@ -10,7 +13,6 @@ version in the System card.
 
 - Checks for available package updates at startup
 - Refreshes repositories with graphical administrator authentication
-- Calls itself **Tumbleweed Updater** or **Leap Updater**, based on the system
 - Runs `zypper dup` on Tumbleweed or `zypper update` on Leap
 - Displays live, readable zypper output
 - Offers to pin the updater to the KDE Plasma taskbar during installation
@@ -27,7 +29,11 @@ version in the System card.
 
 ## Install
 
-Download all files into a Directory, then.
+The easiest way is the `chameleon-updater` package from the Chameleon Tweaks
+repository; see [Chameleon Tweaks](https://github.com/nhaas11/chameleon-tweaks).
+Updates then arrive with your normal system updates.
+
+Or install it with the script: download all files into a folder.
 
 Open a terminal in this folder and run:
 
@@ -36,12 +42,12 @@ chmod +x install.sh uninstall.sh
 ./install.sh
 ```
 
-Then search the Plasma application menu for **openSUSE Updater**. The window
-title changes automatically to **Tumbleweed Updater** or **Leap Updater**.
+Then search the Plasma application menu for **Chameleon Updater**. The System
+card shows whether it is running on Tumbleweed or Leap.
 
 The installer adds `python3-qt6` if it is not already installed.
 
-If openSUSE Updater is running (also in the system tray), the installer closes
+If Chameleon Updater is running (also in the system tray), the installer closes
 it first. Afterwards it starts the new version in the system tray when **Keep
 running in the system tray** is on, also if it wasn't running at that moment. While it is installing updates,
 the installer stops without changing anything: run it again when they're done.
@@ -94,7 +100,8 @@ installed.
 
 Starting the app from the menu while it runs in the tray brings up that window
 instead of a second copy. The preferences are kept in
-`~/.config/Gumshoe.Tech/openSUSE Updater.conf`.
+`~/.config/Gumshoe.Tech/openSUSE Updater.conf` (the file keeps the app's earlier
+name, so settings carry over).
 
 The check runs as your user, which can't refresh the repositories. So the
 installer also adds a timer that refreshes them every 6 hours as root
@@ -166,3 +173,9 @@ non-interactive mode, it stops and reports the issue in the output panel.
 ```bash
 ./uninstall.sh
 ```
+
+## Name
+
+This app was called openSUSE Updater until Beta .08. openSUSE and the Geeko
+are trademarks of SUSE LLC; Chameleon Updater is a community project, not an
+official openSUSE or SUSE product.

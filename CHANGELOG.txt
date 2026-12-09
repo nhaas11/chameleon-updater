@@ -1,5 +1,14 @@
-openSUSE Updater Change Log
-===========================
+Chameleon Updater Change Log
+============================
+
+Beta .09
+--------
+- Renamed from openSUSE Updater to Chameleon Updater, part of Chameleon
+  Tweaks (everyday system settings for openSUSE). openSUSE is a trademark of
+  SUSE, and its guidelines ask that product names not include it. The window
+  is now always called Chameleon Updater; the System card shows Tumbleweed or
+  Leap. Settings, tray autostart and taskbar pins carry over.
+- Packaged as chameleon-updater (it replaces geeko-tweaks-updater).
 
 Beta .08
 --------
