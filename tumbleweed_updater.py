@@ -6,6 +6,7 @@ from __future__ import annotations
 import html
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 
 try:
-    from PyQt6.QtCore import QProcess, QSettings, Qt, QTimer
+    from PyQt6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer
     from PyQt6.QtNetwork import QLocalServer, QLocalSocket
     from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QTextCursor
     from PyQt6.QtWidgets import (
@@ -30,6 +31,9 @@ try:
         QPlainTextEdit,
         QProgressBar,
         QPushButton,
+        QRadioButton,
+        QButtonGroup,
+        QInputDialog,
         QSpinBox,
         QSystemTrayIcon,
         QMenu,
@@ -46,7 +50,7 @@ except ImportError:
 
 
 GENERIC_APP_NAME = "Chameleon Updater"
-VERSION = "Beta .10"
+VERSION = "Beta .11"
 ANSI_ESCAPE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 TABLE_RULE = re.compile(r"^-+(\+-+)+\s*$")       # the ---+----+--- line under a zypper table's header
 
@@ -265,6 +269,53 @@ def cuda_driver_conflict(text: str) -> list[str]:
     return sorted(names)
 
 
+# zypper's dependency problem, as dup prints it before asking which solution to use:
+#   Problem: 1: Detailed information:
+#   - the installed chameleon-monitors-0.2-0.noarch does not belong to a distupgrade repository and must be replaced
+#    Solution 1: install chameleon-monitors-0.3-1.1.noarch from vendor obs://build.opensuse.org/home:nhaas1234
+#     replacing chameleon-monitors-0.2-0.noarch from vendor  (no vendor)
+#    Solution 2: keep obsolete chameleon-monitors-0.2-0.noarch
+#
+#   Choose from above solutions by number or cancel [1/2/c/d/?] (c):
+SOLVER_QUESTION = "Choose from above solutions by number"
+SOLUTION_LINE = re.compile(r"^\s*Solution (\d+): (.*)$")
+# any zypper question waiting for an answer: "... [y/n/v/...? shows all options] (y): "
+MORE_PROMPT = re.compile(r"--More--(\(\d+%\))?")      # the pager zypper shows license texts with
+PROMPT_LINE = re.compile(r"\[(?P<options>[^\]\n]*)\] \((?P<default>[^)\n]*)\):?\s*$")
+
+
+def needs_solution(text: str) -> bool:
+    """zypper stopped at a dependency problem it can't solve on its own (--non-interactive answers "cancel")."""
+    return SOLVER_QUESTION in text
+
+
+def solver_problem(text: str) -> dict | None:
+    """The last dependency problem in zypper's output: {"problem": text, "solutions": [(number, text), ...]}."""
+    end = text.rfind(SOLVER_QUESTION)
+    start = text.rfind("Problem:", 0, end if end >= 0 else len(text))
+    if start < 0:
+        return None
+    lines = text[start:end if end > start else len(text)].splitlines()
+    problem: list[str] = []
+    solutions: list[list] = []
+    for line in lines:
+        match = SOLUTION_LINE.match(line)
+        if match:
+            solutions.append([match.group(1), match.group(2).strip()])
+        elif solutions and line.strip():
+            solutions[-1][1] += "\n" + line.strip()      # "replacing ..." lines belong to the solution above
+        elif not solutions:
+            problem.append(line.strip())
+    description = re.sub(r"^Problem:\s*(\d+:\s*)?(Detailed information:)?\s*", "", "\n".join(problem)).strip()
+    if not solutions:
+        return None
+    return {"problem": description, "solutions": [(number, text) for number, text in solutions]}
+
+
+def same_text(a: str, b: str) -> bool:
+    return " ".join(a.split()) == " ".join(b.split())
+
+
 def flatpak_path() -> str | None:
     return shutil.which("flatpak")
 
@@ -440,6 +491,60 @@ class PreferencesDialog(QDialog):
         layout.addWidget(buttons)
 
 
+class SolutionDialog(QDialog):
+    """Lets the user pick one of zypper's solutions for a dependency problem."""
+
+    def __init__(self, parent: QWidget, problem: dict, waiting: bool) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Choose a solution")
+        self.setMinimumWidth(620)
+        layout = QVBoxLayout(self)
+        intro = QLabel(
+            ("zypper is waiting for your answer. " if waiting else
+             "The update stopped because zypper can't solve this dependency problem on its own. Nothing was changed. ")
+            + "Choose how to solve it:")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        description = QLabel(problem["problem"] or "(zypper gave no details)")
+        description.setWordWrap(True)
+        description.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        description.setStyleSheet("font-family: monospace; padding: 6px;")
+        layout.addWidget(description)
+        self.group = QButtonGroup(self)
+        for index, (number, text) in enumerate(problem["solutions"]):
+            button = QRadioButton(f"Solution {number}")
+            self.group.addButton(button, index)
+            detail = QLabel(text)      # radio buttons don't wrap long package names: the text goes below
+            detail.setWordWrap(True)
+            detail.setStyleSheet("padding: 0 0 4px 26px;")
+            detail.mousePressEvent = lambda _event, button=button: button.setChecked(True)
+            pair = QVBoxLayout()
+            pair.setSpacing(0)
+            pair.addWidget(button)
+            pair.addWidget(detail)
+            layout.addLayout(pair)
+        cancel = QRadioButton("Cancel the update (change nothing)")
+        self.group.addButton(cancel, len(problem["solutions"]))
+        layout.addWidget(cancel)
+        cancel.setChecked(True)
+        note = QLabel("Read each solution carefully: some remove packages or keep old versions.")
+        note.setWordWrap(True)
+        note.setObjectName("Muted")
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.problem = problem
+
+    def choice(self) -> tuple[str, str] | None:
+        """(number, text) of the chosen solution, or None to cancel."""
+        index = self.group.checkedId()
+        if self.result() != QDialog.DialogCode.Accepted or not 0 <= index < len(self.problem["solutions"]):
+            return None
+        return self.problem["solutions"][index]
+
+
 class UpdaterWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -447,6 +552,9 @@ class UpdaterWindow(QMainWindow):
         self.action_name = ""
         self.pending_upgrade = False
         self.after_success = None       # called once when the running command succeeds
+        self.interactive = False        # the running zypper reads answers from us (not --non-interactive)
+        self.prompt_pending = False     # a question of zypper's is being answered
+        self.solver_answers: list[tuple[str, str]] = []   # (problem, solution text) chosen before the rerun
         self.updates_available: bool | None = None   # from the last check; None = not known
         self.tray: QSystemTrayIcon | None = None
         self.quitting = False
@@ -745,7 +853,7 @@ class UpdaterWindow(QMainWindow):
             self._set_buttons(False)
 
     def _append(self, text: str) -> None:
-        clean = ANSI_ESCAPE.sub("", text).replace("\r", "")
+        clean = MORE_PROMPT.sub("", ANSI_ESCAPE.sub("", text)).replace("\r", "")
         if not clean:
             return
         self.output.moveCursor(QTextCursor.MoveOperation.End)
@@ -788,10 +896,12 @@ class UpdaterWindow(QMainWindow):
         self._update_tray_tooltip()
         self._set_buttons(not (self.process and self.process.state() != QProcess.ProcessState.NotRunning))
 
-    def _run(self, program: str, arguments: list[str], action: str, display_command: str, clear: bool = True) -> None:
+    def _run(self, program: str, arguments: list[str], action: str, display_command: str, clear: bool = True,
+             interactive: bool = False) -> None:
         if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
             return
         self.action_name = action
+        self.interactive, self.prompt_pending = interactive, False
         if clear:
             self.output.clear()
         else:
@@ -805,12 +915,83 @@ class UpdaterWindow(QMainWindow):
         self.process.readyReadStandardOutput.connect(self._read_output)
         self.process.finished.connect(self._process_finished)
         self.process.errorOccurred.connect(self._process_error)
+        if interactive:
+            # zypper reads answers only from a terminal (from a pipe it gets "bad stream or EOF"): script(1)
+            # runs it in a pseudo-terminal and passes on what we write. TERM=dumb keeps zypper's output plain
+            # lines, without colours or progress bars redrawn in place.
+            environment = QProcessEnvironment.systemEnvironment()
+            environment.insert("TERM", "dumb")
+            self.process.setProcessEnvironment(environment)
+            # The terminal is made very tall: zypper shows license texts with "more", which then prints them in
+            # full and quits instead of stopping at "--More--" for a key press nobody can give.
+            arguments = ["-qfec", "stty rows 10000 cols 160 2>/dev/null; exec " + shlex.join([program] + arguments),
+                         "/dev/null"]
+            program = "/usr/bin/script"
         self.process.start(program, arguments)
 
     def _read_output(self) -> None:
         if self.process:
             data = bytes(self.process.readAllStandardOutput()).decode("utf-8", errors="replace")
+            if self.interactive and MORE_PROMPT.search(data):
+                self.process.write(b" ")     # zypper's pager ("more") waits for a key: show the next page
             self._append(data)
+            if self.interactive and not self.prompt_pending and data and not data.endswith("\n"):
+                self._check_prompt()
+
+    def _check_prompt(self) -> None:
+        """zypper prints a question without a newline and waits: answer it on its standard input."""
+        text = ANSI_ESCAPE.sub("", self.output.toPlainText())
+        last = text.rsplit("\n", 1)[-1]
+        match = PROMPT_LINE.search(last)
+        if not match:
+            return
+        self.prompt_pending = True
+        if SOLVER_QUESTION in last:
+            QTimer.singleShot(0, lambda: self._answer_solver(text))
+        elif last.lstrip().startswith("Continue?") and match.group("default") == "y":
+            self._answer("y")       # the summary's "Continue? [y/n/v/...]": Install Updates already said yes
+        else:
+            QTimer.singleShot(0, lambda: self._answer_other(text, last, match))
+
+    def _answer(self, answer: str) -> None:
+        if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
+            self.process.write((answer + "\n").encode())     # the terminal echoes it into the output
+        self.prompt_pending = False
+
+    def _answer_solver(self, text: str) -> None:
+        problem = solver_problem(text)
+        if not problem:
+            self._answer("c")
+            return
+        for chosen_problem, chosen_text in self.solver_answers:
+            if same_text(chosen_problem, problem["problem"]):
+                for number, solution in problem["solutions"]:
+                    if same_text(solution, chosen_text):
+                        self._answer(number)
+                        return
+        dialog = SolutionDialog(self, problem, waiting=True)
+        dialog.exec()
+        choice = dialog.choice()
+        self._answer(choice[0] if choice else "c")
+
+    def _answer_other(self, text: str, question: str, match: re.Match) -> None:
+        """A question this app doesn't know: show it and let the user answer."""
+        context = "\n".join(text.splitlines()[-12:-1])
+        options = [option for option in match.group("options").split("/") if option and "?" not in option]
+        answer, ok = QInputDialog.getText(
+            self, "zypper asks",
+            f"{context}\n\n{question.strip()}\n\nAnswer (one of: {', '.join(options)}):",
+            text=match.group("default"))
+        if ok and answer.strip():
+            self._answer(answer.strip())
+            return
+        for safe in ("c", "n", "no", "a"):      # closed the dialog: cancel, say no or abort
+            if safe in options:
+                self._answer(safe)
+                return
+        self.prompt_pending = False
+        if self.process:
+            self.process.terminate()
 
     def _process_error(self, error: QProcess.ProcessError) -> None:
         if error == QProcess.ProcessError.FailedToStart:
@@ -887,6 +1068,8 @@ class UpdaterWindow(QMainWindow):
                 QTimer.singleShot(0, self._offer_license_retry)
             elif self.action_name == "upgrading" and cuda_driver_conflict(self.output.toPlainText()):
                 QTimer.singleShot(0, self._offer_cuda_lock)
+            elif self.action_name == "upgrading" and not self.interactive and needs_solution(self.output.toPlainText()):
+                QTimer.singleShot(0, self._offer_solutions)
             self.status_badge.setText("ATTENTION")
             self.status_badge.setStyleSheet("background:#7f1d1d;color:#fecaca;")
             self._append(f"\nCommand ended with exit code {exit_code}. Review the details above.\n")
@@ -1121,7 +1304,21 @@ class UpdaterWindow(QMainWindow):
         self._run("/usr/bin/pkexec", ["/usr/bin/zypper", "--non-interactive", "addlock"] + names,
                   "locking", f"sudo zypper addlock {' '.join(names)}", clear=False)
 
-    def _start_upgrade(self) -> None:
+    def _offer_solutions(self) -> None:
+        """zypper --non-interactive cancelled at a dependency problem: let the user choose and run it again."""
+        problem = solver_problem(self.output.toPlainText())
+        if not problem:
+            return
+        dialog = SolutionDialog(self, problem, waiting=False)
+        dialog.exec()
+        choice = dialog.choice()
+        if not choice:
+            return
+        self.solver_answers = [(problem["problem"], choice[1])]
+        self._append(f"\nRunning the update again with solution {choice[0]}; you'll be asked about any other problem.\n")
+        self._start_upgrade(interactive=True)
+
+    def _start_upgrade(self, interactive: bool = False) -> None:
         if not shutil.which("pkexec"):
             QMessageBox.critical(self, self.app_name, "pkexec is required for graphical administrator authentication.")
             return
@@ -1134,7 +1331,13 @@ class UpdaterWindow(QMainWindow):
         args = ["/usr/bin/zypper", "--non-interactive", subcommand]
         if self.license_checkbox.isChecked():
             args.append("--auto-agree-with-licenses")
-        self._run("/usr/bin/pkexec", args, "upgrading", command)
+        if interactive:
+            # zypper asks its questions and reads the answers from standard input (see _check_prompt)
+            args[args.index("--non-interactive")] = "--no-color"
+            command = command.replace(" --non-interactive", "")
+        else:
+            self.solver_answers = []
+        self._run("/usr/bin/pkexec", args, "upgrading", command, clear=not interactive, interactive=interactive)
 
     def cancel_process(self) -> None:
         if not self.process:

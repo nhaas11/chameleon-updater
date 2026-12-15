@@ -1,6 +1,20 @@
 Chameleon Updater Change Log
 ============================
 
+Beta .11
+--------
+- When an update stops at a dependency problem zypper can't solve on its own
+  (for example "does not belong to a distupgrade repository", or a package
+  from another vendor), the updater now shows zypper's solutions and lets you
+  choose one. Before, it always took zypper's default answer, cancel. After
+  you choose, the update runs again and the updater answers zypper's
+  questions for you, asking you about any further problems. Cancel the
+  update is still the preselected choice.
+- Questions from zypper the updater doesn't know are shown to you to answer;
+  closing that window answers cancel or no.
+- License texts zypper shows during that rerun appear in full in the output
+  panel instead of waiting for a key press.
+
 Beta .10
 --------
 - Preferences: new option "Open apps from Flathub first in Discover". It makes

@@ -1,6 +1,6 @@
 # Chameleon Updater
 
-**Updater Version Beta .10**
+**Updater Version Beta .11**
 
 Part of [Chameleon Tweaks](https://github.com/nhaas11/chameleon-tweaks):
 everyday system settings for openSUSE.
