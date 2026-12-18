@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Gumshoe.Tech</vendor>
+  <vendor_url>https://github.com/nhaas11/chameleon-updater</vendor_url>
+  <action id="tech.gumshoe.chameleon-updater.helper">
+    <description>Install system updates and manage snapshots and disk space</description>
+    <message>Chameleon Updater needs your administrator password to update the system or manage snapshots</message>
+    <icon_name>tumbleweed-updater</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/tumbleweed-updater/chameleon-updater-helper</annotate>
+  </action>
+</policyconfig>

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import html
+import json
 import os
 import re
 import shlex
@@ -15,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 try:
-    from PyQt6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer
+    from PyQt6.QtCore import QFileSystemWatcher, QProcess, QProcessEnvironment, QSettings, Qt, QTimer
     from PyQt6.QtNetwork import QLocalServer, QLocalSocket
     from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QTextCursor
     from PyQt6.QtWidgets import (
@@ -33,7 +34,13 @@ try:
         QPushButton,
         QRadioButton,
         QButtonGroup,
+        QComboBox,
+        QAbstractItemView,
+        QHeaderView,
         QInputDialog,
+        QTableWidget,
+        QTableWidgetItem,
+        QTabWidget,
         QSpinBox,
         QSystemTrayIcon,
         QMenu,
@@ -50,7 +57,7 @@ except ImportError:
 
 
 GENERIC_APP_NAME = "Chameleon Updater"
-VERSION = "Beta .11"
+VERSION = "Beta .12"
 ANSI_ESCAPE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 TABLE_RULE = re.compile(r"^-+(\+-+)+\s*$")       # the ---+----+--- line under a zypper table's header
 
@@ -375,6 +382,92 @@ def detect_platform(os_info: dict[str, str]) -> tuple[str, str, str, str]:
     return "unsupported", GENERIC_APP_NAME, os_info.get("NAME", "Unknown Linux system"), version
 
 
+# ---------------------------------------------------------------- disk space and snapshots
+
+HELPER_NAME = "chameleon-updater-helper"
+SPACE_MARKER = "CHAMELEON-SPACE "
+NOT_ENOUGH_SPACE = 75           # the helper's exit code when an update doesn't fit
+LOW_SPACE = 10 * 1000 ** 3      # below this much free space the main window warns
+SNAPPER_CONFIG = Path("/etc/snapper/configs/root")
+
+# name: (update snapshots, important snapshots, snapshot share of drive %, drive kept free %, hourly)
+SNAPSHOT_PRESETS = {
+    "openSUSE default": (10, 10, 50, 20, False),
+    "Small drive (under 64 GB)": (4, 4, 30, 25, False),
+    "Fewer snapshots": (6, 6, 40, 20, False),
+}
+
+
+def helper_path() -> str | None:
+    """The administrator helper: installed with the package, or next to this file in a source checkout."""
+    for candidate in (Path("/usr/libexec/tumbleweed-updater") / HELPER_NAME, Path(__file__).with_name(HELPER_NAME)):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def human_size(n: float) -> str:
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1000 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}"
+        n /= 1000
+    return f"{n:.1f} TB"
+
+
+def drive_space(path: str = "/") -> tuple[int, int]:
+    """(free, total) bytes on the drive holding path."""
+    st = os.statvfs(path)
+    return st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
+
+
+def home_on_system_drive() -> bool:
+    try:
+        return os.statvfs(str(Path.home())).f_fsid == os.statvfs("/").f_fsid
+    except OSError:
+        return False
+
+
+def read_snapper_config() -> dict[str, str]:
+    """The root snapper settings (the file is readable without a password)."""
+    config = {}
+    try:
+        for line in SNAPPER_CONFIG.read_text(encoding="utf-8").splitlines():
+            m = re.match(r'^\s*([A-Z_]+)\s*=\s*"?(.*?)"?\s*$', line)
+            if m:
+                config[m.group(1)] = m.group(2)
+    except OSError:
+        pass
+    return config
+
+
+def limit_maximum(value: str, default: int) -> int:
+    """snapper limits are "10" or a range "2-10": the most snapshots kept."""
+    m = re.match(r"^\s*(\d+)(?:\s*-\s*(\d+))?\s*$", value or "")
+    if not m:
+        return default
+    return int(m.group(2) or m.group(1))
+
+
+def percent(value: str, default: int) -> int:
+    try:
+        return max(0, min(100, round(float(value) * 100)))
+    except (TypeError, ValueError):
+        return default
+
+
+def space_marker(text: str) -> dict | None:
+    """The helper's report when an update doesn't fit (the last one in the output)."""
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if line.startswith(SPACE_MARKER):
+            try:
+                return json.loads(line[len(SPACE_MARKER):])
+            except ValueError:
+                return None
+    return None
+
+
 class PreferencesDialog(QDialog):
     def __init__(self, parent: QWidget, discover_off: bool, packagekit_present: bool,
                  flatpak_first: bool, flatpak_first_available: bool) -> None:
@@ -440,6 +533,21 @@ class PreferencesDialog(QDialog):
         flatpak_explanation.setWordWrap(True)
         flatpak_explanation.setObjectName("Muted")
         layout.addWidget(flatpak_explanation)
+
+        space_heading = QLabel("Disk space and snapshots")
+        space_heading.setObjectName("SectionLabel")
+        layout.addSpacing(12)
+        layout.addWidget(space_heading)
+        space_row = QHBoxLayout()
+        free, total = drive_space("/")
+        space_text = QLabel(f"System drive: {human_size(free)} free of {human_size(total)}. Free-space check before "
+                            "updates, snapshot limits and cleanup are in their own window.")
+        space_text.setWordWrap(True)
+        space_text.setObjectName("Muted")
+        self.space_button = QPushButton("Disk Space && Snapshots…")
+        space_row.addWidget(space_text, 1)
+        space_row.addWidget(self.space_button)
+        layout.addLayout(space_row)
 
         tray_heading = QLabel("System tray")
         tray_heading.setObjectName("SectionLabel")
@@ -545,6 +653,389 @@ class SolutionDialog(QDialog):
         return self.problem["solutions"][index]
 
 
+class SpaceDialog(QDialog):
+    """Disk space and snapshots: the free-space check before updates, snapper's limits, the snapshot
+    list, and freeing up space. Changes that need the administrator password run in the main window,
+    so their output shows in the log."""
+
+    def __init__(self, window: "UpdaterWindow", parent: QWidget | None = None) -> None:
+        super().__init__(parent or window)
+        self.window = window
+        self.loader: QProcess | None = None
+        self.rows: list[dict] = []
+        self.setWindowTitle("Disk Space & Snapshots")
+        self.setMinimumSize(800, 640)
+        outer = QVBoxLayout(self)
+        layout = outer      # where section() and note() add; switched to each tab below
+
+        def section(text: str) -> None:
+            label = QLabel(text)
+            label.setObjectName("SectionLabel")
+            layout.addSpacing(8)
+            layout.addWidget(label)
+
+        def note(text: str) -> QLabel:
+            label = QLabel(text)
+            label.setWordWrap(True)
+            label.setObjectName("Muted")
+            layout.addWidget(label)
+            return label
+
+        def tab(title: str) -> QVBoxLayout:
+            page = QWidget()
+            box = QVBoxLayout(page)
+            self.tabs.addTab(page, title)
+            return box
+
+        # the drive
+        section("System drive")
+        free, total = drive_space("/")
+        self.drive_label = QLabel()
+        layout.addWidget(self.drive_label)
+        self.drive_bar = QProgressBar()
+        self.drive_bar.setTextVisible(False)
+        self.drive_bar.setMaximumHeight(10)
+        layout.addWidget(self.drive_bar)
+        self._show_drive(free, total)
+        if home_on_system_drive():
+            note("Your home folder is on this drive too, so large downloads, videos or virtual machines there "
+                 "also use this space.")
+
+        self.tabs = QTabWidget()
+        outer.addWidget(self.tabs, 1)
+        layout = tab("Settings")
+
+        # before updating
+        section("Before installing updates")
+        self.check_box = QCheckBox("Check that there's enough free space for the update first")
+        self.check_box.setChecked(setting_bool("space/check", True))
+        layout.addWidget(self.check_box)
+        auto_row = QHBoxLayout()
+        auto_row.addWidget(QLabel("If there isn't enough:"))
+        self.auto_combo = QComboBox()
+        self.auto_combo.addItems(["Ask me what to do",
+                                  "Remove old update snapshots and downloaded packages automatically"])
+        self.auto_combo.setCurrentIndex(1 if setting_bool("space/auto", False) else 0)
+        auto_row.addWidget(self.auto_combo, 1)
+        layout.addLayout(auto_row)
+        note("The check compares the update's size with the free space. On a drive with snapshots an update "
+             "needs about three times its download size: the download, the new files, and the old files that "
+             "the \"before\" snapshot keeps. Removing snapshots always keeps the newest pair, the running "
+             "system and the default snapshot.")
+        self.check_box.toggled.connect(self._save_choices)
+        self.auto_combo.currentIndexChanged.connect(self._save_choices)
+        self.check_box.toggled.connect(self.auto_combo.setEnabled)
+        self.auto_combo.setEnabled(self.check_box.isChecked())
+
+        # snapper limits
+        section("Snapshot limits")
+        config = read_snapper_config()
+        self.has_snapper = bool(config) and shutil.which("snapper") is not None
+        self.quota = bool(config.get("QGROUP"))
+        preset_row = QHBoxLayout()
+        preset_row.addWidget(QLabel("Preset:"))
+        self.preset_combo = QComboBox()
+        self.preset_combo.addItems(["Custom"] + list(SNAPSHOT_PRESETS))
+        preset_row.addWidget(self.preset_combo, 1)
+        layout.addLayout(preset_row)
+        grid = QVBoxLayout()
+
+        def spin_row(text: str, low: int, high: int, value: int, suffix: str = "") -> QSpinBox:
+            row = QHBoxLayout()
+            row.addWidget(QLabel(text), 1)
+            spin = QSpinBox()
+            spin.setRange(low, high)
+            spin.setValue(value)
+            if suffix:
+                spin.setSuffix(suffix)
+            row.addWidget(spin)
+            grid.addLayout(row)
+            return spin
+
+        self.number_spin = spin_row("Keep at most this many snapshots from updates", 2, 50,
+                                    limit_maximum(config.get("NUMBER_LIMIT", ""), 10))
+        self.important_spin = spin_row("Keep at most this many important snapshots (kernel and big updates)", 2, 50,
+                                       limit_maximum(config.get("NUMBER_LIMIT_IMPORTANT", ""), 10))
+        self.space_spin = spin_row("Snapshots may use at most this share of the drive", 5, 90,
+                                   percent(config.get("SPACE_LIMIT"), 50), " %")
+        self.free_spin = spin_row("Keep at least this share of the drive free", 0, 50,
+                                  percent(config.get("FREE_LIMIT"), 20), " %")
+        layout.addLayout(grid)
+        self.timeline_box = QCheckBox("Also take a snapshot every hour (timeline snapshots)")
+        self.timeline_box.setChecked(config.get("TIMELINE_CREATE", "no") == "yes")
+        layout.addWidget(self.timeline_box)
+        if not self.has_snapper:
+            note("Snapper isn't set up for the system drive (it isn't btrfs, or snapper isn't installed), so there "
+                 "are no snapshots to manage.")
+            for w in (self.preset_combo, self.number_spin, self.important_spin, self.space_spin, self.free_spin,
+                      self.timeline_box):
+                w.setEnabled(False)
+        elif not self.quota:
+            note("The two share limits need btrfs quotas, which are off on this system; only the snapshot counts "
+                 "apply.")
+            self.space_spin.setEnabled(False)
+            self.free_spin.setEnabled(False)
+        else:
+            note("Snapper removes the oldest snapshots past these limits. With the share limits it may keep fewer "
+                 "than the counts above when the drive gets full, but never fewer than 2.")
+        self.preset_combo.currentTextChanged.connect(self._apply_preset)
+        for spin in (self.number_spin, self.important_spin, self.space_spin, self.free_spin):
+            spin.valueChanged.connect(lambda _v: self.preset_combo.setCurrentIndex(0))
+        self.timeline_box.toggled.connect(lambda _v: self.preset_combo.setCurrentIndex(0))
+        limits_row = QHBoxLayout()
+        limits_row.addStretch()
+        self.limits_button = QPushButton("Save Snapshot Limits…")
+        self.limits_button.setEnabled(self.has_snapper)
+        self.limits_button.clicked.connect(self._save_limits)
+        limits_row.addWidget(self.limits_button)
+        layout.addLayout(limits_row)
+        layout.addStretch()
+
+        # snapshot list
+        layout = tab("Snapshots")
+        list_row = QHBoxLayout()
+        self.list_label = QLabel("Seeing the snapshots asks for your administrator password.")
+        self.list_label.setObjectName("Muted")
+        self.list_label.setWordWrap(True)
+        self.list_button = QPushButton("Show Snapshots")
+        self.list_button.setEnabled(self.has_snapper)
+        self.list_button.clicked.connect(self._load)
+        list_row.addWidget(self.list_label, 1)
+        list_row.addWidget(self.list_button)
+        layout.addLayout(list_row)
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["#", "Date", "Kind", "Description", "Only in it", ""])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.table.setVisible(False)
+        self.table.itemSelectionChanged.connect(self._selection_changed)
+        layout.addWidget(self.table, 1)
+        self.list_spacer = QWidget()
+        layout.addWidget(self.list_spacer, 1)       # keeps the label at the top until the list is shown
+        delete_row = QHBoxLayout()
+        self.delete_button = QPushButton("Delete Selected…")
+        self.delete_button.setEnabled(False)
+        self.delete_button.clicked.connect(self._delete)
+        delete_row.addWidget(self.delete_button)
+        delete_row.addStretch()
+        layout.addLayout(delete_row)
+
+        buttons = QHBoxLayout()
+        self.free_button = QPushButton("Free Up Space…")
+        self.free_button.clicked.connect(self._free_up)
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+        buttons.addWidget(self.free_button)
+        buttons.addStretch()
+        buttons.addWidget(close)
+        outer.addLayout(buttons)
+
+        if not helper_path():
+            for w in (self.limits_button, self.list_button, self.free_button):
+                w.setEnabled(False)
+            self.list_label.setText("The administrator helper (chameleon-updater-helper) isn't installed.")
+
+    # ---------------------------------------------------------------- pieces
+
+    def _show_drive(self, free: int, total: int) -> None:
+        used = total - free
+        share = round(100 * used / total) if total else 0
+        amount = f"<b>{human_size(free)} free</b>"
+        if free < LOW_SPACE or (total and free < total * 0.1):
+            amount = f"<span style='color:#ef4444'>{amount} (low)</span>"
+        self.drive_label.setText(f"{amount} of {human_size(total)} ({share}% used)")
+        self.drive_bar.setRange(0, 100)
+        self.drive_bar.setValue(share)
+
+    def _save_choices(self) -> None:
+        store = settings()
+        store.setValue("space/check", self.check_box.isChecked())
+        store.setValue("space/auto", self.auto_combo.currentIndex() == 1)
+        store.sync()
+
+    def _apply_preset(self, name: str) -> None:
+        if name not in SNAPSHOT_PRESETS:
+            return
+        number, important, space, keep_free, hourly = SNAPSHOT_PRESETS[name]
+        for widget, value in ((self.number_spin, number), (self.important_spin, important),
+                              (self.space_spin, space), (self.free_spin, keep_free)):
+            widget.blockSignals(True)
+            widget.setValue(value)
+            widget.blockSignals(False)
+        self.timeline_box.blockSignals(True)
+        self.timeline_box.setChecked(hourly)
+        self.timeline_box.blockSignals(False)
+
+    def _busy(self) -> bool:
+        if self.window.process and self.window.process.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(self, "Disk Space & Snapshots", "Wait until the running operation has finished.")
+            return True
+        return False
+
+    def _save_limits(self) -> None:
+        if self._busy():
+            return
+        pairs = [f"NUMBER_LIMIT=2-{self.number_spin.value()}",
+                 f"NUMBER_LIMIT_IMPORTANT=2-{self.important_spin.value()}",
+                 f"TIMELINE_CREATE={'yes' if self.timeline_box.isChecked() else 'no'}"]
+        if self.quota:
+            pairs += [f"SPACE_LIMIT={self.space_spin.value() / 100:.2f}", f"FREE_LIMIT={self.free_spin.value() / 100:.2f}"]
+        answer = QMessageBox.question(
+            self, "Save snapshot limits?",
+            "Save these snapshot limits? Snapshots beyond them are removed right away (the running system's "
+            "snapshot is never removed).\n\n" + "\n".join(pairs),
+            QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Save, QMessageBox.StandardButton.Save)
+        if answer != QMessageBox.StandardButton.Save:
+            return
+        self.accept()
+        self.window.run_helper(["set-config"] + pairs, "saving snapshot limits",
+                               "sudo snapper -c root set-config " + " ".join(pairs) + " && sudo snapper cleanup number")
+
+    def _load(self) -> None:
+        helper = helper_path()
+        if not helper or (self.loader and self.loader.state() != QProcess.ProcessState.NotRunning):
+            return
+        self.list_button.setEnabled(False)
+        self.list_label.setText("Reading the snapshots…")
+        self.loader = QProcess(self)
+        self.loader.finished.connect(self._loaded)
+        self.loader.start("/usr/bin/pkexec", [helper, "status"])
+
+    def _loaded(self, code: int, _status) -> None:
+        self.list_button.setEnabled(True)
+        self.list_button.setText("Reload")
+        raw = bytes(self.loader.readAllStandardOutput()).decode("utf-8", errors="replace") if self.loader else ""
+        try:
+            data = json.loads(raw.strip().splitlines()[-1]) if code == 0 and raw.strip() else None
+        except ValueError:
+            data = None
+        if not data:
+            self.list_label.setText("Couldn't read the snapshots (the password was cancelled, or snapper failed).")
+            return
+        self._show_drive(data["free"], data["total"])
+        self.rows = sorted((r for r in data.get("snapshots", []) if r["number"] != 0),
+                           key=lambda r: r["number"], reverse=True)
+        sizes = [r["used"] for r in self.rows if r.get("used") is not None]
+        held = f"; they hold about {human_size(sum(sizes))} that only they use" if sizes else ""
+        extra = []
+        if data.get("package_cache", 0) > 200 * 1000 ** 2:
+            extra.append(f"downloaded packages {human_size(data['package_cache'])}")
+        if data.get("journal", 0) > 300 * 1000 ** 2:
+            extra.append(f"system log {human_size(data['journal'])}")
+        self.list_label.setText(f"{len(self.rows)} snapshots{held}."
+                                + (f" Also: {', '.join(extra)}." if extra else ""))
+        kinds = {"pre": "Before update", "post": "After update", "single": "Single"}
+        self.table.setRowCount(len(self.rows))
+        for i, r in enumerate(self.rows):
+            note = []
+            if r["active"]:
+                note.append("running now")
+            if r["default"]:
+                note.append("default")
+            if r["important"]:
+                note.append("important")
+            cells = [str(r["number"]), r["date"][:16], kinds.get(r["type"], r["type"]), r["description"],
+                     human_size(r["used"]) if r.get("used") is not None else "—", ", ".join(note)]
+            for c, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                if r["active"] or r["default"]:
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+                    item.setForeground(QColor("#9ca3af"))
+                    item.setToolTip("The running system's snapshot can't be deleted.")
+                self.table.setItem(i, c, item)
+        self.table.resizeColumnsToContents()
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.list_spacer.setVisible(False)
+        self.table.setVisible(True)
+
+    def _selected_numbers(self) -> list[int]:
+        rows = sorted({index.row() for index in self.table.selectionModel().selectedRows()})
+        return [self.rows[r]["number"] for r in rows if not (self.rows[r]["active"] or self.rows[r]["default"])]
+
+    def _selection_changed(self) -> None:
+        self.delete_button.setEnabled(bool(self._selected_numbers()))
+
+    def _delete(self) -> None:
+        numbers = self._selected_numbers()
+        if not numbers or self._busy():
+            return
+        # a "before" snapshot without its "after" one (or the other way round) is of little use: offer both
+        by_number = {r["number"]: r for r in self.rows}
+        partners = set()
+        for n in numbers:
+            r = by_number[n]
+            if r["type"] == "pre":
+                partners |= {x["number"] for x in self.rows if x["type"] == "post" and x.get("pre") == n}
+            elif r["type"] == "post" and r.get("pre") in by_number:
+                partners.add(r["pre"])
+        partners -= set(numbers)
+        partners = {n for n in partners if not (by_number[n]["active"] or by_number[n]["default"])}
+        listed = ", ".join(map(str, numbers))
+        text = (f"Delete snapshot{'s' if len(numbers) > 1 else ''} {listed}? You can't roll the system back to "
+                "a deleted snapshot.")
+        if partners:
+            text += (f"\n\nSnapshot{'s' if len(partners) > 1 else ''} {', '.join(map(str, sorted(partners)))} "
+                     "belong to the same updates (before/after pairs) and will be deleted too.")
+        answer = QMessageBox.warning(self, "Delete snapshots?", text,
+                                     QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes,
+                                     QMessageBox.StandardButton.Cancel)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        todo = sorted(set(numbers) | partners)
+        self.accept()
+        self.window.run_helper(["delete"] + [str(n) for n in todo], "deleting snapshots",
+                               "sudo snapper -c root delete --sync " + " ".join(map(str, todo)))
+
+    def _free_up(self) -> None:
+        if self._busy():
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Free up space")
+        box = QVBoxLayout(dialog)
+        intro = QLabel("Choose what to clean up. Your own files aren't touched.")
+        intro.setWordWrap(True)
+        box.addWidget(intro)
+        limits = QCheckBox("Remove snapshots beyond the snapshot limits")
+        limits.setChecked(self.has_snapper)
+        limits.setEnabled(self.has_snapper)
+        cache = QCheckBox("Remove downloaded package files (zypper clean)")
+        cache.setChecked(True)
+        journal = QCheckBox("Shrink the system log to 200 MB (journalctl --vacuum-size)")
+        journal.setChecked(True)
+        unused = QCheckBox("Remove Flatpak runtimes no app uses any more")
+        unused.setChecked(bool(flatpak_path()))
+        unused.setEnabled(bool(flatpak_path()))
+        balance = QCheckBox("Compact the drive afterwards (btrfs balance; can take several minutes)")
+        balance.setChecked(False)
+        for w in (limits, cache, journal, unused, balance):
+            box.addWidget(w)
+        hint = QLabel("To remove particular snapshots, select them in the list and press Delete Selected.")
+        hint.setWordWrap(True)
+        hint.setObjectName("Muted")
+        box.addWidget(hint)
+        ok = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        ok.accepted.connect(dialog.accept)
+        ok.rejected.connect(dialog.reject)
+        box.addWidget(ok)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        flags = [flag for flag, w in (("--limits", limits), ("--cache", cache), ("--journal", journal),
+                                      ("--balance", balance)) if w.isChecked() and w.isEnabled()]
+        want_flatpak = unused.isChecked() and unused.isEnabled()
+        if not flags and not want_flatpak:
+            return
+        self.accept()
+        if want_flatpak and flags:
+            self.window.after_success = lambda: QTimer.singleShot(0, self.window.remove_unused_flatpaks)
+        if flags:
+            self.window.run_helper(["free-space"] + flags, "freeing space", "Free up space: " + " ".join(flags))
+        else:
+            self.window.remove_unused_flatpaks()
+
+
 class UpdaterWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -581,6 +1072,70 @@ class UpdaterWindow(QMainWindow):
         self._apply_style()
         self._check_platform()
         self.apply_tray_settings()
+        self._watch_own_files()
+
+    # ------------------------------------------------------------------ a new version installed
+
+    def _watch_own_files(self) -> None:
+        """Notice when a package update (from this app or from a terminal) replaces this app's files: then
+        close and start the new version, once nothing is running."""
+        self.own_file = Path(__file__).resolve()
+        self.own_stamp = self._file_stamp()
+        self.restart_asked = False
+        self.own_watcher = QFileSystemWatcher([str(self.own_file.parent)], self)
+        self.restart_timer = QTimer(self)
+        self.restart_timer.setSingleShot(True)
+        self.restart_timer.setInterval(5000)    # let rpm finish writing all files first
+        self.restart_timer.timeout.connect(self.restart_if_replaced)
+        self.own_watcher.directoryChanged.connect(lambda _path: self.restart_timer.start())
+
+    def _file_stamp(self) -> tuple[int, int] | None:
+        try:
+            info = self.own_file.stat()
+            return info.st_ino, info.st_mtime_ns
+        except OSError:
+            return None
+
+    def _installed_version(self) -> str:
+        try:
+            match = re.search(r'^VERSION = "([^"]+)"', self.own_file.read_text(encoding="utf-8"), re.MULTILINE)
+            return match.group(1) if match else ""
+        except OSError:
+            return ""
+
+    def restart_if_replaced(self) -> None:
+        stamp = self._file_stamp()
+        if stamp is None or stamp == self.own_stamp or self.restart_asked:
+            return      # unchanged, or being replaced right now (the timer fires again), or already asked
+        if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
+            return      # called again when the running operation's checks are finished
+        new_version = self._installed_version() or "a new version"
+        if self.isVisible() and self.output.toPlainText().strip():
+            # keep the user's update details on screen until they choose
+            self.restart_asked = True
+            self._append(f"\n{self.app_name} itself was updated to {new_version}.\n")
+            answer = QMessageBox.question(
+                self, "Restart Chameleon Updater?",
+                f"{self.app_name} itself was updated to {new_version}. Close this version and start the new one "
+                "now?\n\nThe update details shown now will be cleared.",
+                QMessageBox.StandardButton.No | QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.Yes)
+            if answer != QMessageBox.StandardButton.Yes:
+                self._append("Close and open the updater again to use the new version.\n")
+                return
+        self.restart_into_new_version()
+
+    def restart_into_new_version(self) -> None:
+        launcher = shutil.which("tumbleweed-updater")
+        program, arguments = (launcher, []) if launcher else (sys.executable, [str(self.own_file)])
+        # the window open: open it again (with a fresh check); only in the tray: start in the tray again
+        arguments += [] if self.isVisible() else ["--tray", "--restart"]
+        server = getattr(self, "copy_server", None)
+        if server:
+            server.close()      # so the new copy doesn't hand over to this one
+        if QProcess.startDetached(program, arguments)[0]:
+            self.quit_app()
+        elif server:
+            server.listen(f"tumbleweed-updater-{os.getuid()}")
 
     # ------------------------------------------------------------------ system tray
 
@@ -692,6 +1247,9 @@ class UpdaterWindow(QMainWindow):
         preferences.setShortcut(QKeySequence.StandardKey.Preferences)
         preferences.triggered.connect(self.show_preferences)
         settings_menu.addAction(preferences)
+        space = QAction("&Disk Space && Snapshots…", self)
+        space.triggered.connect(lambda: self.show_space_dialog())
+        settings_menu.addAction(space)
 
     def _build_ui(self) -> None:
         self._build_menu()
@@ -731,7 +1289,11 @@ class UpdaterWindow(QMainWindow):
         )
         self.last_check_label = QLabel("<b>Last checked</b><br>Not checked yet")
         self.update_count_label = QLabel("<b>Updates</b><br>Unknown")
-        for widget in (self.system_label, self.last_check_label, self.update_count_label):
+        self.drive_label = QLabel()
+        self.drive_label.setToolTip("Free space on the drive the system is installed on. "
+                                    "Settings > Disk Space & Snapshots helps free some up.")
+        self._show_drive_space()
+        for widget in (self.system_label, self.last_check_label, self.update_count_label, self.drive_label):
             widget.setTextFormat(Qt.TextFormat.RichText)
             info_layout.addWidget(widget, 1)
         layout.addWidget(info_card)
@@ -1000,6 +1562,7 @@ class UpdaterWindow(QMainWindow):
     def _process_finished(self, exit_code: int, _status: QProcess.ExitStatus) -> None:
         self._read_output()
         self._set_busy(False)
+        self._show_drive_space()
         now = datetime.now().strftime("%b %d, %Y at %I:%M %p")
 
         # zypper uses informational success codes in addition to zero:
@@ -1064,6 +1627,9 @@ class UpdaterWindow(QMainWindow):
             elif self.action_name == "checking-flatpak":
                 self.flatpak_count = None
                 self._finish_check()
+            elif self.action_name == "upgrading" and exit_code == NOT_ENOUGH_SPACE \
+                    and space_marker(self.output.toPlainText()):
+                QTimer.singleShot(0, self._offer_space)
             elif self.action_name == "upgrading" and needs_license(self.output.toPlainText()):
                 QTimer.singleShot(0, self._offer_license_retry)
             elif self.action_name == "upgrading" and cuda_driver_conflict(self.output.toPlainText()):
@@ -1084,6 +1650,7 @@ class UpdaterWindow(QMainWindow):
         flatpak_first = discover_prefers_flatpak()
         dialog = PreferencesDialog(self, discover_off, state != "absent", flatpak_first,
                                    discover_flatpak_available())
+        dialog.space_button.clicked.connect(lambda: self.show_space_dialog(dialog))
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         store = settings()
@@ -1121,6 +1688,88 @@ class UpdaterWindow(QMainWindow):
             + ("Discover's system updates are off: update with this app.\n" if want_off
                else "Discover's system updates are on again.\n"))
         self._run("/usr/bin/pkexec", args, label, shown)
+
+    def _show_drive_space(self) -> None:
+        free, total = drive_space("/")
+        if not total:
+            self.drive_label.setText("<b>System drive</b><br>Unknown")
+            return
+        low = free < LOW_SPACE or free < total * 0.1
+        colour = "#fca5a5" if low else "#9ca3af"
+        self.drive_label.setText(
+            f"<b>System drive</b><br>{human_size(free)} free"
+            f"<br><span style='color:{colour}'>{'Low on space' if low else 'of ' + human_size(total)}</span>")
+
+    def show_space_dialog(self, parent: QWidget | None = None) -> None:
+        if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(parent or self, self.app_name, "Wait until the running operation has finished.")
+            return
+        SpaceDialog(self, parent).exec()
+
+    def run_helper(self, arguments: list[str], action: str, display_command: str) -> bool:
+        """Run the administrator helper (snapper limits, deleting snapshots, freeing space) in the log."""
+        helper = helper_path()
+        if not helper or not shutil.which("pkexec"):
+            QMessageBox.critical(self, self.app_name,
+                                 "The administrator helper (chameleon-updater-helper) or pkexec isn't installed.")
+            return False
+        self._run("/usr/bin/pkexec", [helper] + arguments, action, display_command)
+        return True
+
+    def remove_unused_flatpaks(self) -> None:
+        """flatpak uninstall --unused: runtimes and extensions no installed app needs any more."""
+        flatpak = flatpak_path()
+        if not flatpak:
+            return
+        self._run(flatpak, ["uninstall", "--unused", "-y", "--noninteractive"], "removing unused Flatpaks",
+                  "flatpak uninstall --unused", clear=self.output.toPlainText() == "")
+
+    def _offer_space(self) -> None:
+        """The helper stopped the update before it started: it doesn't fit on the system drive."""
+        report = space_marker(self.output.toPlainText()) or {}
+        need, free = report.get("need", 0), report.get("free", 0)
+        short = max(0, need - free)
+        text = (f"The update needs about {human_size(need)} of free space on the system drive, but only "
+                f"{human_size(free)} is free. Nothing was changed.")
+        if report.get("tried"):
+            text += ("\n\nRemoving old update snapshots and downloaded packages didn't free enough. The rest of "
+                     "the space is used by files that only you can decide about")
+            text += (", for example in your home folder, which is on the same drive." if home_on_system_drive()
+                     else ".")
+            text += (" Disk Space & Snapshots also lists the remaining snapshots, and can shrink the system log "
+                     "and remove unused Flatpak runtimes.")
+        else:
+            count = report.get("snapshots")
+            if count:
+                text += f"\n\nThere are {count} snapshots; old ones often hold most of the missing {human_size(short)}."
+        self._append("\n" + text + "\n")
+        box = QMessageBox(QMessageBox.Icon.Warning, "Not enough free space", text, parent=self)
+        free_button = None
+        if not report.get("tried"):
+            free_button = box.addButton("Free Up Space and Update", QMessageBox.ButtonRole.AcceptRole)
+            free_button.setToolTip("Removes snapshots beyond the limits, downloaded packages, then the oldest update "
+                                   "snapshots (keeping the newest pair and the running system) until it fits.")
+        manage = box.addButton("Disk Space && Snapshots…", QMessageBox.ButtonRole.ActionRole)
+        anyway = box.addButton("Update Anyway", QMessageBox.ButtonRole.DestructiveRole)
+        anyway.setToolTip("If the drive fills up during the update, it stops half-way and the system may not start.")
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        if free_button:
+            box.setDefaultButton(free_button)
+        box.exec()
+        clicked = box.clickedButton()
+        if free_button and clicked == free_button:
+            self._start_upgrade(space="auto")
+        elif clicked == manage:
+            self.show_space_dialog()
+        elif clicked == anyway:
+            sure = QMessageBox.warning(
+                self, "Update without enough space?",
+                "If the drive fills up while packages are being installed, the update stops half-way and the "
+                "system may not start. A snapshot rollback can usually repair that, but freeing space first is "
+                "safer.\n\nUpdate anyway?",
+                QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.Cancel)
+            if sure == QMessageBox.StandardButton.Yes:
+                self._start_upgrade(space="skip")
 
     def _check_after_change(self) -> None:
         """After a refresh or an upgrade: check again, keeping the previous output above the new check's."""
@@ -1165,6 +1814,7 @@ class UpdaterWindow(QMainWindow):
         self._set_buttons(not (self.process and self.process.state() != QProcess.ProcessState.NotRunning))
         system_new = self.system_count if (self.system_count and not self.system_stale) else 0
         self._notify(system_new, (self.flatpak_count or 0) if flatpak_wanted() else 0)
+        QTimer.singleShot(0, self.restart_if_replaced)     # an update just installed may have replaced this app
 
     def confirm_flatpak_update(self) -> None:
         """Apps installed for all users (system) need administrator rights: flatpak run through pkexec, with one
@@ -1318,7 +1968,7 @@ class UpdaterWindow(QMainWindow):
         self._append(f"\nRunning the update again with solution {choice[0]}; you'll be asked about any other problem.\n")
         self._start_upgrade(interactive=True)
 
-    def _start_upgrade(self, interactive: bool = False) -> None:
+    def _start_upgrade(self, interactive: bool = False, space: str = "") -> None:
         if not shutil.which("pkexec"):
             QMessageBox.critical(self, self.app_name, "pkexec is required for graphical administrator authentication.")
             return
@@ -1337,6 +1987,18 @@ class UpdaterWindow(QMainWindow):
             command = command.replace(" --non-interactive", "")
         else:
             self.solver_answers = []
+        helper = helper_path()
+        if helper:
+            # the helper checks the free space first (and can make room), then runs zypper itself
+            if not space:
+                if interactive or not setting_bool("space/check", True):
+                    space = "skip"
+                else:
+                    space = "auto" if setting_bool("space/auto", False) else "check"
+            options = {"check": ["--check"], "auto": ["--check", "--auto-free"], "skip": ["--no-check"]}[space]
+            args = [helper, "update"] + options + ["--"] + args[1:]
+            if space != "skip":
+                command = "check free space, then " + command
         self._run("/usr/bin/pkexec", args, "upgrading", command, clear=not interactive, interactive=interactive)
 
     def cancel_process(self) -> None:
@@ -1481,6 +2143,7 @@ def main() -> int:
         return 0
     window = UpdaterWindow()
     server = listen_for_other_copies(window, server_name)
+    window.copy_server = server
 
     if start_in_tray or (restarted and window.tray_wanted()):
         if not window.tray_wanted():

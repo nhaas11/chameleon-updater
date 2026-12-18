@@ -1,0 +1,376 @@
+#!/usr/bin/python3
+"""Chameleon Updater's administrator helper (run through pkexec).
+
+It does only these jobs, with checked arguments:
+
+  status                         JSON: free space, snapper settings and snapshots, cache and log sizes
+  set-config KEY=VALUE ...       change the root snapper settings (only the keys listed in CONFIG_KEYS)
+  delete NUMBER ...              delete snapshots (never 0, the running one or the default one)
+  free-space [--limits] [--cache] [--journal] [--balance]
+                                 apply the snapshot limits, remove downloaded packages, shrink the
+                                 system journal to 200 MB, compact the drive (btrfs balance)
+  update [--check|--no-check] [--auto-free] -- ZYPPER_ARGS
+                                 check free space for the update first, then run zypper dup/update
+
+Exit code 75 from update means "not enough free space"; the line starting with SPACE_MARKER says how much.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+SNAPPER = "/usr/bin/snapper"
+ZYPPER = "/usr/bin/zypper"
+CONFIG = "root"
+SPACE_MARKER = "CHAMELEON-SPACE "
+NOT_ENOUGH_SPACE = 75
+GIB = 1024 ** 3
+MARGIN = 1 * GIB          # room left over after the update
+JOURNAL_SIZE = "200M"
+
+# zypper arguments the GUI may pass (nothing else, so this helper can't run arbitrary zypper commands)
+ZYPPER_ALLOWED = {"--non-interactive", "--no-color", "dup", "update", "--auto-agree-with-licenses"}
+
+CONFIG_KEYS = {
+    "NUMBER_LIMIT": re.compile(r"^\d{1,3}(-\d{1,3})?$"),
+    "NUMBER_LIMIT_IMPORTANT": re.compile(r"^\d{1,3}(-\d{1,3})?$"),
+    "SPACE_LIMIT": re.compile(r"^0(\.\d{1,3})?$|^1(\.0{1,3})?$"),
+    "FREE_LIMIT": re.compile(r"^0(\.\d{1,3})?$"),
+    "TIMELINE_CREATE": re.compile(r"^(yes|no)$"),
+}
+
+UNITS = {"B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": GIB, "TiB": 1024 ** 4,
+         "kB": 1000, "MB": 1000 ** 2, "GB": 1000 ** 3, "TB": 1000 ** 4}
+
+
+def say(text=""):
+    print(text, flush=True)
+
+
+def human(n):
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1000 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}"
+        n /= 1000
+    return f"{n:.1f} TB"
+
+
+def free_bytes(path="/"):
+    st = os.statvfs(path)
+    return st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
+
+
+def run(args, check=False, quiet=False):
+    """Run a command, passing its output through. Returns the exit code."""
+    if not quiet:
+        say("$ " + " ".join(args))
+    result = subprocess.run(args, stdin=subprocess.DEVNULL)
+    if check and result.returncode != 0:
+        raise SystemExit(result.returncode)
+    return result.returncode
+
+
+def capture(args, env=None):
+    result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env)
+    return result.returncode, result.stdout, result.stderr
+
+
+# ---------------------------------------------------------------- snapper
+
+def have_snapper():
+    if not os.path.exists(SNAPPER) or not os.path.exists(f"/etc/snapper/configs/{CONFIG}"):
+        return False
+    return True
+
+
+def read_config():
+    config = {}
+    try:
+        with open(f"/etc/snapper/configs/{CONFIG}", encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r'^\s*([A-Z_]+)\s*=\s*"?(.*?)"?\s*$', line)
+                if m:
+                    config[m.group(1)] = m.group(2)
+    except OSError:
+        pass
+    return config
+
+
+def snapshots():
+    """The root config's snapshots as a list of dicts (newest last)."""
+    columns = "number,default,active,type,pre-number,date,cleanup,description,userdata,used-space"
+    code, out, _ = capture([SNAPPER, "--jsonout", "-c", CONFIG, "list", "--columns", columns])
+    if code != 0:  # older snapper, or no quota for used-space
+        code, out, _ = capture([SNAPPER, "--jsonout", "-c", CONFIG, "list", "--columns", columns.rsplit(",", 1)[0]])
+    if code != 0:
+        return []
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return []
+    rows = data.get(CONFIG, []) if isinstance(data, dict) else data
+    out_rows = []
+    for row in rows:
+        try:
+            number = int(row.get("number"))
+        except (TypeError, ValueError):
+            continue
+        userdata = row.get("userdata") or {}
+        if isinstance(userdata, str):  # "important=yes, key=value"
+            userdata = dict(part.strip().split("=", 1) for part in userdata.split(",") if "=" in part)
+        used = row.get("used-space")
+        try:
+            used = int(used) if used not in (None, "") else None
+        except (TypeError, ValueError):
+            used = None
+        out_rows.append({
+            "number": number, "default": bool(row.get("default")), "active": bool(row.get("active")),
+            "type": row.get("type") or "", "pre": row.get("pre-number"), "date": row.get("date") or "",
+            "cleanup": row.get("cleanup") or "", "description": row.get("description") or "",
+            "important": str(userdata.get("important", "")).lower() == "yes", "used": used,
+        })
+    return out_rows
+
+
+def protected(rows):
+    """Snapshots that must never be deleted: 0 (the live system), the running one, the default one."""
+    keep = {0}
+    for r in rows:
+        if r["default"] or r["active"]:
+            keep.add(r["number"])
+    return keep
+
+
+def delete_snapshots(numbers):
+    if not numbers:
+        return 0
+    return run([SNAPPER, "-c", CONFIG, "delete", "--sync"] + [str(n) for n in numbers])
+
+
+# ---------------------------------------------------------------- jobs
+
+def cmd_status(_args):
+    free, total = free_bytes("/")
+    cache = 0
+    for base, _dirs, files in os.walk("/var/cache/zypp/packages"):
+        for name in files:
+            try:
+                cache += os.path.getsize(os.path.join(base, name))
+            except OSError:
+                pass
+    journal = 0
+    for base, _dirs, files in os.walk("/var/log/journal"):
+        for name in files:
+            try:
+                journal += os.path.getsize(os.path.join(base, name))
+            except OSError:
+                pass
+    snapper = have_snapper()
+    print(json.dumps({
+        "free": free, "total": total, "package_cache": cache, "journal": journal,
+        "snapper": snapper, "config": read_config() if snapper else {},
+        "snapshots": snapshots() if snapper else [],
+    }))
+    return 0
+
+
+def cmd_set_config(args):
+    if not have_snapper():
+        say("Snapper isn't set up for the system drive.")
+        return 1
+    pairs = []
+    for arg in args:
+        key, _, value = arg.partition("=")
+        if key not in CONFIG_KEYS or not CONFIG_KEYS[key].match(value):
+            say(f"Refusing setting {arg!r}.")
+            return 2
+        pairs.append(f"{key}={value}")
+    if not pairs:
+        return 2
+    code = run([SNAPPER, "-c", CONFIG, "set-config"] + pairs)
+    if code == 0:
+        say("Snapshot settings saved. Removing snapshots beyond the new limits...")
+        run([SNAPPER, "-c", CONFIG, "cleanup", "number"])
+        if "TIMELINE_CREATE=no" in pairs:
+            run([SNAPPER, "-c", CONFIG, "cleanup", "timeline"])
+        free, _ = free_bytes("/")
+        say(f"Free space on the system drive now: {human(free)}.")
+    return code
+
+
+def cmd_delete(args):
+    if not have_snapper():
+        say("Snapper isn't set up for the system drive.")
+        return 1
+    try:
+        wanted = sorted({int(a) for a in args})
+    except ValueError:
+        say("Snapshot numbers must be whole numbers.")
+        return 2
+    rows = snapshots()
+    keep = protected(rows)
+    known = {r["number"] for r in rows}
+    refused = [n for n in wanted if n in keep]
+    if refused:
+        say(f"Not deleting {', '.join(map(str, refused))}: the running system's snapshot can't be deleted.")
+    todo = [n for n in wanted if n not in keep and n in known]
+    if not todo:
+        say("Nothing to delete.")
+        return 0 if not refused else 1
+    before, _ = free_bytes("/")
+    code = delete_snapshots(todo)
+    after, _ = free_bytes("/")
+    say(f"Deleted {len(todo)} snapshot{'s' if len(todo) != 1 else ''}. Freed about {human(max(0, after - before))}; "
+        f"{human(after)} is free now.")
+    return code
+
+
+def cmd_free_space(args):
+    allowed = {"--limits", "--cache", "--journal", "--balance"}
+    if not args or any(a not in allowed for a in args):
+        say("Usage: free-space [--limits] [--cache] [--journal] [--balance]")
+        return 2
+    before, _ = free_bytes("/")
+    say(f"Free space on the system drive: {human(before)}.")
+    if "--limits" in args and have_snapper():
+        say("\nRemoving snapshots beyond the limits in the snapshot settings...")
+        run([SNAPPER, "-c", CONFIG, "cleanup", "number"])
+        run([SNAPPER, "-c", CONFIG, "cleanup", "timeline"])
+        run([SNAPPER, "-c", CONFIG, "cleanup", "empty-pre-post"])
+    if "--cache" in args:
+        say("\nRemoving downloaded package files...")
+        run([ZYPPER, "--non-interactive", "clean", "--all"])
+    if "--journal" in args:
+        say(f"\nShrinking the system log to {JOURNAL_SIZE}B...")
+        run(["/usr/bin/journalctl", f"--vacuum-size={JOURNAL_SIZE}"])
+    if "--balance" in args and capture(["/usr/bin/findmnt", "-no", "FSTYPE", "/"])[1].strip() == "btrfs":
+        say("\nCompacting the drive (btrfs balance). This can take several minutes...")
+        run(["/usr/sbin/btrfs", "balance", "start", "-dusage=50", "/"])
+    after, _ = free_bytes("/")
+    say(f"\nFree space on the system drive now: {human(after)} (was {human(before)}).")
+    return 0
+
+
+def parse_sizes(text):
+    """Download size (not yet cached) and the extra installed size from zypper's summary."""
+    def size(s):
+        m = re.match(r"([\d.,]+)\s*([KMGT]?i?B|[kMGT]B)", s.strip())
+        if not m:
+            return 0
+        return int(float(m.group(1).replace(",", "")) * UNITS.get(m.group(2), 1))
+    download = cached = extra = 0
+    m = re.search(r"Overall download size:\s*([\d.,]+\s*\S+?)\.\s*Already cached:\s*([\d.,]+\s*\S+?)\.", text)
+    if m:
+        download, cached = size(m.group(1)), size(m.group(2))
+    m = re.search(r"additional\s+([\d.,]+\s*\S+)\s+will be used", text)
+    if m:
+        extra = size(m.group(1))
+    return download, cached, extra
+
+
+def space_needed(download, cached, extra):
+    """Rough room an update needs on a btrfs system with snapshots: the downloads, the new files, and the
+    old files, which the "before" snapshot keeps until it's deleted (installed files are about twice
+    the size of the compressed packages)."""
+    return max(0, download - cached) + 2 * download + max(0, extra) + MARGIN
+
+
+def free_room(need, auto_reason):
+    """Make room for an update: snapshot limits, package cache, then the oldest update snapshots."""
+    say(f"\nFreeing space ({auto_reason})...")
+    if have_snapper():
+        run([SNAPPER, "-c", CONFIG, "cleanup", "number"])
+    if free_bytes("/")[0] >= need:
+        return True
+    run([ZYPPER, "--non-interactive", "clean", "--all"])
+    if free_bytes("/")[0] >= need or not have_snapper():
+        return free_bytes("/")[0] >= need
+    rows = snapshots()
+    keep = protected(rows)
+    # update snapshots, oldest first; keep the newest pair so the last update can still be undone
+    updates = [r for r in rows if r["cleanup"] == "number" and r["number"] not in keep]
+    newest = sorted(updates, key=lambda r: r["number"])[-2:]
+    keep |= {r["number"] for r in newest}
+    candidates = sorted((r for r in updates if r["number"] not in keep), key=lambda r: r["number"])
+    while candidates and free_bytes("/")[0] < need:
+        first = candidates.pop(0)
+        group = [first["number"]]
+        # delete a "pre" snapshot together with its "post"
+        partner = next((r for r in candidates if r["type"] == "post" and r["pre"] == first["number"]), None)
+        if partner:
+            candidates.remove(partner)
+            group.append(partner["number"])
+        delete_snapshots(group)
+    return free_bytes("/")[0] >= need
+
+
+def cmd_update(args):
+    if "--" not in args:
+        say("Usage: update [--check|--no-check] [--auto-free] -- ZYPPER_ARGS")
+        return 2
+    split = args.index("--")
+    options, zypper_args = args[:split], args[split + 1:]
+    if any(o not in ("--check", "--no-check", "--auto-free") for o in options) \
+            or any(a not in ZYPPER_ALLOWED for a in zypper_args) \
+            or not ({"dup", "update"} & set(zypper_args)):
+        say("Refusing these update arguments.")
+        return 2
+    check = "--no-check" not in options
+    if check:
+        say("Checking that there's enough free space for the update...")
+        sub = "dup" if "dup" in zypper_args else "update"
+        dry = [ZYPPER, "--non-interactive", sub, "--dry-run"]
+        if "--auto-agree-with-licenses" in zypper_args:
+            dry.append("--auto-agree-with-licenses")
+        env = dict(os.environ, LC_ALL="C.UTF-8", LANG="C.UTF-8")
+        code, out, err = capture(dry, env=env)
+        download, cached, extra = parse_sizes(out)
+        if "Nothing to do" in out:
+            say("Nothing to update.")
+        elif not download and code not in (0, 100, 102, 103):
+            say("(Couldn't work out the update's size first; zypper explains below.)")
+        else:
+            need = space_needed(download, cached, extra)
+            free, total = free_bytes("/")
+            say(f"Download {human(max(0, download - cached))}, about {human(need)} of free space needed; "
+                f"{human(free)} is free.")
+            if free < need:
+                if "--auto-free" in options:
+                    if not free_room(need, "the update needs more room"):
+                        free, _ = free_bytes("/")
+                        say(f"\nStill only {human(free)} free after removing old snapshots and downloads.")
+                        print(SPACE_MARKER + json.dumps({"need": need, "free": free, "total": total,
+                                                         "download": download, "tried": True}), flush=True)
+                        return NOT_ENOUGH_SPACE
+                    say(f"Enough room now: {human(free_bytes('/')[0])} free.")
+                else:
+                    count = len([r for r in snapshots() if r["number"] != 0]) if have_snapper() else 0
+                    print(SPACE_MARKER + json.dumps({"need": need, "free": free, "total": total,
+                                                     "download": download, "snapshots": count,
+                                                     "tried": False}), flush=True)
+                    return NOT_ENOUGH_SPACE
+        say("")
+    os.execv(ZYPPER, [ZYPPER] + zypper_args)
+
+
+def main(argv):
+    if os.geteuid() != 0:
+        print("This helper must run as root (through pkexec).", file=sys.stderr)
+        return 1
+    if not argv:
+        print(__doc__)
+        return 2
+    jobs = {"status": cmd_status, "set-config": cmd_set_config, "delete": cmd_delete,
+            "free-space": cmd_free_space, "update": cmd_update}
+    job = jobs.get(argv[0])
+    if not job:
+        print(__doc__)
+        return 2
+    return job(argv[1:])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

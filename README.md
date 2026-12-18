@@ -26,6 +26,8 @@ version in the System card.
 - Also checks for and installs **Flatpak** app updates (can be turned off)
 - Optionally runs in the **system tray**, checks for updates on a schedule and
   shows a notification when updates are available (see below)
+- Checks that an update **fits on the system drive** before installing it, and
+  manages **snapshots** and free space (see below)
 
 ## Install
 
@@ -117,6 +119,53 @@ installer also adds a timer that refreshes them every 6 hours as root
 (`tumbleweed-updater-refresh.timer`; it only downloads repository data and
 installs nothing). Without it, checks only see new updates after **Refresh
 Repositories** or another refresh.
+
+## Disk space and snapshots
+
+On a btrfs system with snapper, every update leaves a "before" and an "after"
+snapshot. The old files stay on the drive as long as the "before" snapshot
+exists, so snapshots can fill the drive until updates fail and the desktop
+stops working.
+
+Before installing updates, the updater asks zypper how big the update is
+(`zypper dup --dry-run`) and compares that with the free space. It counts
+about three times the download size: the downloaded packages, the new files,
+and the old files the "before" snapshot keeps, plus 1 GiB. If the update
+doesn't fit, nothing is changed and the updater offers to:
+
+- **Free Up Space and Update**: remove snapshots beyond snapper's limits
+  (`snapper cleanup number`), the downloaded packages (`zypper clean --all`),
+  then the oldest update snapshots, a before/after pair at a time, until the
+  update fits. The newest pair, the running system's snapshot and the default
+  snapshot are always kept.
+- open **Disk Space & Snapshots**, or **Update Anyway**.
+
+**Settings › Disk Space & Snapshots** (also in Preferences) has:
+
+- whether to check before updates, and whether to free up space automatically
+  instead of asking;
+- snapper's limits in `/etc/snapper/configs/root`: how many update snapshots
+  and important snapshots to keep (`NUMBER_LIMIT`, `NUMBER_LIMIT_IMPORTANT`),
+  how much of the drive snapshots may use and how much to keep free
+  (`SPACE_LIMIT`, `FREE_LIMIT`, only with btrfs quotas on), and hourly
+  snapshots (`TIMELINE_CREATE`), with presets, including one for drives under
+  64 GB. Saving runs `snapper cleanup number` straight away;
+- the list of snapshots with the space only each one uses, and deleting the
+  selected ones (with their before/after partner). The running and default
+  snapshots can't be deleted;
+- **Free Up Space**: snapshots beyond the limits, downloaded packages, the
+  system log down to 200 MB (`journalctl --vacuum-size=200M`), unused Flatpak
+  runtimes (`flatpak uninstall --unused`) and compacting the drive
+  (`btrfs balance start -dusage=50 /`).
+
+These steps run in `/usr/libexec/tumbleweed-updater/chameleon-updater-helper`
+through `pkexec`. Its polkit action, `tech.gumshoe.chameleon-updater.helper`,
+asks for the administrator password and remembers it for a few minutes. The
+helper accepts only these jobs; for updates it runs zypper only with `dup` or
+`update` and the options the app uses.
+
+Your home folder is often on the same drive. If freeing up system space isn't
+enough, look for large files there (for example with Filelight).
 
 ## Editable change log
 

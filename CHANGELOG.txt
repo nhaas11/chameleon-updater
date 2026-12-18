@@ -1,6 +1,38 @@
 Chameleon Updater Change Log
 ============================
 
+Beta .12
+--------
+- Free-space check before updates: the updater works out how much room the
+  update needs (on a drive with snapshots about three times its download
+  size) and stops before changing anything if it doesn't fit. It then
+  offers to free up space and update, to open Disk Space & Snapshots, or to
+  update anyway. Preferences can make it free up space automatically
+  instead of asking, or turn the check off.
+- Freeing up space removes snapshots beyond snapper's limits, then the
+  downloaded packages, then the oldest update snapshots, one before/after
+  pair at a time, until the update fits. It always keeps the newest pair,
+  the running system and the default snapshot.
+- New window, Settings > Disk Space & Snapshots (also in Preferences):
+  snapper's limits for how many snapshots to keep and how much of the
+  drive they may use, with presets (one for drives under 64 GB), hourly
+  snapshots on or off, the list of snapshots with the space only each one
+  uses, deleting selected snapshots (with their before/after partner), and
+  Free Up Space: snapshots beyond the limits, downloaded packages, the
+  system log down to 200 MB, unused Flatpak runtimes, and compacting the
+  drive (btrfs balance).
+- The main window shows the free space on the system drive and warns when
+  it's low.
+- When Chameleon Updater itself is updated (by its own update, or with
+  zypper in a terminal), the running copy closes and starts the new
+  version once nothing is running: in the tray if it was only in the tray,
+  with its window if the window was open. If the window shows an update's
+  details, it asks first. (The first time, from Beta .11, close it by hand:
+  older versions don't notice.)
+- The administrator steps run in a small helper,
+  chameleon-updater-helper, with its own password prompt that's remembered
+  for a few minutes.
+
 Beta .11
 --------
 - When an update stops at a dependency problem zypper can't solve on its own
