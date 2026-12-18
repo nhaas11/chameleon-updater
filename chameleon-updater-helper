@@ -11,6 +11,10 @@ It does only these jobs, with checked arguments:
                                  system journal to 200 MB, compact the drive (btrfs balance)
   update [--check|--no-check] [--auto-free] -- ZYPPER_ARGS
                                  check free space for the update first, then run zypper dup/update
+  duplicates                     JSON: packages rpm lists twice (left over from an interrupted update);
+                                 runs without root too
+  fix-duplicates NEVRA ...       remove those leftover entries from the rpm database only, when that is
+                                 safe (no scripts, every file also belongs to the version that stays)
 
 Exit code 75 from update means "not enough free space"; the line starting with SPACE_MARKER says how much.
 """
@@ -22,6 +26,7 @@ import subprocess
 import sys
 
 SNAPPER = "/usr/bin/snapper"
+RPM = "/usr/bin/rpm"
 ZYPPER = "/usr/bin/zypper"
 CONFIG = "root"
 SPACE_MARKER = "CHAMELEON-SPACE "
@@ -356,7 +361,77 @@ def cmd_update(args):
     os.execv(ZYPPER, [ZYPPER] + zypper_args)
 
 
+# ---------------------------------------------------------------- duplicate rpm entries
+
+def rpm_lines(args):
+    code, out, _ = capture([RPM] + args, env=dict(os.environ, LC_ALL="C.UTF-8"))
+    return out.splitlines() if code == 0 else []
+
+
+def duplicates():
+    """Packages installed in two or more versions with the same name and architecture, when that isn't
+    normal for them (kernels and the like may be installed several times; gpg-pubkey entries are keys).
+    The entry installed last stays; for each older one, say whether dropping it from the database is safe."""
+    groups = {}
+    for line in rpm_lines(["-qa", "--qf", "%{NAME}\\t%{ARCH}\\t%{VERSION}-%{RELEASE}\\t%{INSTALLTIME}\\n"]):
+        parts = line.split("\t")
+        if len(parts) != 4 or parts[0] == "gpg-pubkey" or parts[1] == "(none)":
+            continue
+        name, arch, evr, when = parts
+        groups.setdefault((name, arch), []).append({"nevra": f"{name}-{evr}.{arch}", "version": evr,
+                                                     "installed": int(when or 0)})
+    found = []
+    for (name, arch), entries in sorted(groups.items()):
+        if len(entries) < 2:
+            continue
+        if any(line.startswith("multiversion(") for e in entries for line in rpm_lines(["-q", "--provides", e["nevra"]])):
+            continue
+        entries.sort(key=lambda e: e["installed"])
+        keep = entries[-1]
+        if entries[-2]["installed"] == keep["installed"]:
+            continue        # installed in the same second: can't tell which one is left over
+        keep_files = set(rpm_lines(["-q", "--qf", "[%{FILENAMES}\\n]", keep["nevra"]]))
+        for old in entries[:-1]:
+            reason = ""
+            if rpm_lines(["-q", "--scripts", "--triggers", "--filetriggers", old["nevra"]]):
+                reason = "it has install or remove scripts"
+            else:
+                extra = set(rpm_lines(["-q", "--qf", "[%{FILENAMES}\\n]", old["nevra"]])) - keep_files
+                if extra:
+                    reason = (f"{len(extra)} of its files {'does' if len(extra) == 1 else 'do'} not belong to "
+                              "the newer version")
+            found.append({"name": name, "arch": arch, "old": old["nevra"], "old_version": old["version"],
+                          "keep": keep["nevra"], "keep_version": keep["version"], "safe": not reason,
+                          "reason": reason})
+    return found
+
+
+def cmd_duplicates(_args):
+    print(json.dumps(duplicates()))
+    return 0
+
+
+def cmd_fix_duplicates(args):
+    if not args:
+        say("Usage: fix-duplicates NEVRA ...")
+        return 2
+    safe = {d["old"]: d for d in duplicates() if d["safe"]}
+    refused = [a for a in args if a not in safe]
+    if refused:
+        say("Not removing these (not a leftover entry, or not safe): " + ", ".join(refused))
+        return 2
+    code = 0
+    for nevra in args:
+        d = safe[nevra]
+        say(f"{d['name']}: removing the leftover entry for {d['old_version']} "
+            f"(the files stay; they belong to {d['keep_version']})")
+        code = run([RPM, "-e", "--justdb", "--nodeps", "--noscripts", "--notriggers", nevra]) or code
+    return code
+
+
 def main(argv):
+    if argv[:1] == ["duplicates"]:
+        return cmd_duplicates(argv[1:])     # only reads the rpm database: no root needed
     if os.geteuid() != 0:
         print("This helper must run as root (through pkexec).", file=sys.stderr)
         return 1
@@ -364,7 +439,7 @@ def main(argv):
         print(__doc__)
         return 2
     jobs = {"status": cmd_status, "set-config": cmd_set_config, "delete": cmd_delete,
-            "free-space": cmd_free_space, "update": cmd_update}
+            "free-space": cmd_free_space, "update": cmd_update, "fix-duplicates": cmd_fix_duplicates}
     job = jobs.get(argv[0])
     if not job:
         print(__doc__)

@@ -1,6 +1,17 @@
 Chameleon Updater Change Log
 ============================
 
+Beta .13
+--------
+- Leftover package entries: when an update is interrupted (for example rpm
+  crashes) after a package's new version was installed but before the old
+  one was removed, rpm lists both versions. After each update check the
+  updater looks for this. When every file of the old version also belongs
+  to the new one and the old version has no scripts, it offers to remove
+  just the old entry from the package database (rpm -e --justdb), which
+  touches no files. Otherwise it explains and changes nothing. Kernels,
+  which are meant to be installed in several versions, are left alone.
+
 Beta .12
 --------
 - Free-space check before updates: the updater works out how much room the

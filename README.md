@@ -167,6 +167,25 @@ helper accepts only these jobs; for updates it runs zypper only with `dup` or
 Your home folder is often on the same drive. If freeing up system space isn't
 enough, look for large files there (for example with Filelight).
 
+## Leftover package entries
+
+If an update is interrupted between installing a package's new version and
+removing the old one (for example rpm crashes with "Segmentation fault"), rpm
+lists both versions, and later updates can report conflicts. After each update
+check the updater runs `chameleon-updater-helper duplicates` (no password
+needed) to find packages installed twice with the same name and architecture,
+skipping kernels and other packages meant to be installed in several versions.
+
+When every file of the older entry also belongs to the newer one and the older
+entry has no scripts, it offers to remove only the database entry:
+
+```bash
+sudo rpm -e --justdb --nodeps <old package>
+```
+
+The helper checks those conditions again as root before doing it. Otherwise
+it explains what it found and changes nothing.
+
 ## Editable change log
 
 The app's **Change Log** button reads this plain-text file:

@@ -57,7 +57,7 @@ except ImportError:
 
 
 GENERIC_APP_NAME = "Chameleon Updater"
-VERSION = "Beta .12"
+VERSION = "Beta .13"
 ANSI_ESCAPE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 TABLE_RULE = re.compile(r"^-+(\+-+)+\s*$")       # the ---+----+--- line under a zypper table's header
 
@@ -1057,6 +1057,8 @@ class UpdaterWindow(QMainWindow):
         self.flatpak_available: bool | None = None
         self.flatpak_output_start = 0
         self.flatpak_steps: list[tuple[str, list[str], str]] = []
+        self.duplicate_probe: QProcess | None = None
+        self.duplicates_reported: set[str] = set()     # leftover entries already shown this session
         self.check_timer = QTimer(self)
         self.check_timer.timeout.connect(self.background_check)
         self.os_info = read_os_release()
@@ -1706,15 +1708,63 @@ class UpdaterWindow(QMainWindow):
             return
         SpaceDialog(self, parent).exec()
 
-    def run_helper(self, arguments: list[str], action: str, display_command: str) -> bool:
+    def run_helper(self, arguments: list[str], action: str, display_command: str, clear: bool = True) -> bool:
         """Run the administrator helper (snapper limits, deleting snapshots, freeing space) in the log."""
         helper = helper_path()
         if not helper or not shutil.which("pkexec"):
             QMessageBox.critical(self, self.app_name,
                                  "The administrator helper (chameleon-updater-helper) or pkexec isn't installed.")
             return False
-        self._run("/usr/bin/pkexec", [helper] + arguments, action, display_command)
+        self._run("/usr/bin/pkexec", [helper] + arguments, action, display_command, clear=clear)
         return True
+
+    def look_for_duplicates(self) -> None:
+        """Packages rpm lists twice, left over when an update was interrupted (rpm crashed or the power
+        went off between installing the new version and removing the old one). Reading the package
+        database needs no password."""
+        helper = helper_path()
+        if not helper or (self.duplicate_probe and self.duplicate_probe.state() != QProcess.ProcessState.NotRunning):
+            return
+        self.duplicate_probe = QProcess(self)
+        self.duplicate_probe.finished.connect(self._duplicates_found)
+        self.duplicate_probe.start(helper, ["duplicates"])
+
+    def _duplicates_found(self, code: int, _status) -> None:
+        probe, self.duplicate_probe = self.duplicate_probe, None
+        try:
+            found = json.loads(bytes(probe.readAllStandardOutput()).decode()) if probe and code == 0 else []
+        except ValueError:
+            found = []
+        new = [d for d in found if d["old"] not in self.duplicates_reported]
+        if not new or not self.isVisible() or (self.process and self.process.state() != QProcess.ProcessState.NotRunning):
+            return      # in the tray, or busy: offered at the next check with the window open
+        self.duplicates_reported |= {d["old"] for d in new}
+        safe = [d for d in new if d["safe"]]
+        unsafe = [d for d in new if not d["safe"]]
+        listed = "\n".join(f"  {d['name']}: {d['old_version']} and {d['keep_version']}" for d in new)
+        text = ("The package database lists two versions of:\n\n" + listed + "\n\n"
+                "This happens when an update is interrupted after a package's new version was installed but "
+                "before its old version was removed. It can make later updates report conflicts.")
+        self._append("\n" + text + "\n")
+        for d in unsafe:
+            self._append(f"{d['name']} {d['old_version']} can't be removed safely by this app: {d['reason']}. "
+                         "Running the update again often clears it.\n")
+        if not safe:
+            QMessageBox.information(self, "Leftover package entries", text + "\n\nThe old entries can't be removed "
+                                    "safely here (details in the output panel). Running the update again often "
+                                    "clears them.")
+            return
+        names = ", ".join(d["name"] for d in safe)
+        answer = QMessageBox.question(
+            self, "Remove leftover package entries?",
+            text + f"\n\nFor {names}, every file of the old version also belongs to the new one and the old "
+            "version has no scripts, so its entry can be removed from the package database without touching "
+            "any files.\n\nRemove the old entries?\n\nCommand: sudo rpm -e --justdb --nodeps "
+            + " ".join(d["old"] for d in safe),
+            QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.Yes)
+        if answer == QMessageBox.StandardButton.Yes:
+            self.run_helper(["fix-duplicates"] + [d["old"] for d in safe], "removing leftover package entries",
+                            "sudo rpm -e --justdb --nodeps " + " ".join(d["old"] for d in safe), clear=False)
 
     def remove_unused_flatpaks(self) -> None:
         """flatpak uninstall --unused: runtimes and extensions no installed app needs any more."""
@@ -1815,6 +1865,7 @@ class UpdaterWindow(QMainWindow):
         system_new = self.system_count if (self.system_count and not self.system_stale) else 0
         self._notify(system_new, (self.flatpak_count or 0) if flatpak_wanted() else 0)
         QTimer.singleShot(0, self.restart_if_replaced)     # an update just installed may have replaced this app
+        QTimer.singleShot(0, self.look_for_duplicates)
 
     def confirm_flatpak_update(self) -> None:
         """Apps installed for all users (system) need administrator rights: flatpak run through pkexec, with one
