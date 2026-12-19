@@ -9,9 +9,14 @@ if [[ ! -r /etc/os-release ]] || ! grep -Eqi 'tumbleweed|leap' /etc/os-release; 
     echo "Warning: This installer supports openSUSE Leap and openSUSE Tumbleweed."
 fi
 
-if ! rpm -q --whatprovides python3-qt6 >/dev/null 2>&1; then
-    echo "Installing the Qt 6 Python dependency..."
-    sudo zypper --non-interactive install python3-qt6
+# Qt 6 for Python, and Kirigami with Kirigami Addons for the window
+needed=()
+for package in python3-qt6 kf6-kirigami-imports kf6-qqc2-desktop-style kirigami-addons6 qt6-declarative-imports; do
+    rpm -q --whatprovides "$package" >/dev/null 2>&1 || needed+=("$package")
+done
+if [ ${#needed[@]} -gt 0 ]; then
+    echo "Installing what the window needs: ${needed[*]}..."
+    sudo zypper --non-interactive install "${needed[@]}"
 fi
 
 # Close a running copy (in the system tray, or its window) first, so the new version is the one that runs
@@ -47,6 +52,7 @@ fi
 
 echo "Installing Chameleon Updater..."
 sudo install -Dm755 "$app_dir/tumbleweed_updater.py" /usr/libexec/tumbleweed-updater/tumbleweed_updater.py
+sudo install -Dm644 "$app_dir/qml/Main.qml" /usr/libexec/tumbleweed-updater/qml/Main.qml
 sudo install -Dm755 "$app_dir/chameleon-updater-helper" /usr/libexec/tumbleweed-updater/chameleon-updater-helper
 sudo install -Dm644 "$app_dir/tech.gumshoe.chameleon-updater.policy" /usr/share/polkit-1/actions/tech.gumshoe.chameleon-updater.policy
 sudo install -Dm644 "$app_dir/tumbleweed-updater.svg" /usr/libexec/tumbleweed-updater/tumbleweed-updater.svg

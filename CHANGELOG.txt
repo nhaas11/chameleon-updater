@@ -1,6 +1,22 @@
 Chameleon Updater Change Log
 ============================
 
+Beta .92
+--------
+- The window is rebuilt with Kirigami and Kirigami Addons, in the style of the
+  other Chameleon Tweaks apps, and follows the Plasma colour scheme (light or
+  dark) instead of its own dark colours.
+- Updates tab: a small status card, the license switch and the Install and
+  Flatpak buttons on one row, and the update details filling the rest of the
+  window. The status (READY, CHECKING, ATTENTION…) sits beside the tabs.
+- Check for Updates and Refresh Repositories are in the toolbar;
+  Preferences, Disk Space & Snapshots and the Change Log in its menu (⋮).
+- Repositories and Signing Keys are lists with a tick box per row; the
+  pencil on a repository edits it. Their buttons are in the toolbar.
+- Preferences and Disk Space & Snapshots open as pages in the window;
+  questions and zypper's dependency choices open as dialogs in the window.
+- New tests (tests/test_window.py).
+
 Beta .91
 --------
 - More room for Update details: the System, Last checked, Updates and

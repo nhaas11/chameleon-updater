@@ -1,13 +1,15 @@
 # Chameleon Updater
 
-**Updater Version Beta .11**
+**Updater Version Beta .92**
 
 Part of [Chameleon Tweaks](https://github.com/nhaas11/chameleon-tweaks):
 everyday system settings for openSUSE.
 
-A focused Qt 6 desktop interface for checking and installing updates on openSUSE
-Leap and Tumbleweed. It detects the platform automatically and displays its
-version in the System card.
+A focused desktop app for checking and installing updates on openSUSE Leap and
+Tumbleweed, built with Kirigami like the other Chameleon apps. It detects the
+platform automatically and displays its version in the System card. The window
+has three tabs (Updates, Repositories, Signing Keys); Preferences, Disk Space &
+Snapshots and the Change Log are in the menu (⋮) at the top right.
 
 ## Features
 
@@ -21,7 +23,7 @@ version in the System card.
 - Optional automatic acceptance of package license agreements
 - Prevents the window from closing while an operation is running
 - Warns before interrupting a package operation
-- **Settings › Preferences** can turn off system updates in KDE Discover, so they
+- **the menu (⋮) › Preferences** can turn off system updates in KDE Discover, so they
   run only through this app (see below)
 - Also checks for and installs **Flatpak** app updates (can be turned off)
 - Optionally runs in the **system tray**, checks for updates on a schedule and
@@ -50,7 +52,7 @@ chmod +x install.sh uninstall.sh
 Then search the Plasma application menu for **Chameleon Updater**. The System
 card shows whether it is running on Tumbleweed or Leap.
 
-The installer adds `python3-qt6` if it is not already installed.
+The installer adds `python3-qt6` and the Kirigami packages the window needs (`kf6-kirigami-imports`, `kf6-qqc2-desktop-style`, `kirigami-addons6`, `qt6-declarative-imports`) if they are missing.
 
 If Chameleon Updater is running (also in the system tray), the installer closes
 it first. Afterwards it starts the new version in the system tray when **Keep
@@ -67,7 +69,7 @@ The installer asks whether to add the updater to the Plasma taskbar. Answer
 
 KDE Discover installs system updates through PackageKit, and PackageKit often
 conflicts with zypper ("System management is locked", half-finished updates).
-**Settings › Preferences… › Turn off system updates in Discover** (Ctrl+,):
+**the menu (⋮) › Preferences… › Turn off system updates in Discover** (Ctrl+,):
 
 - stops PackageKit and keeps it from starting
   (`sudo systemctl mask --now packagekit.service`, through the password dialog),
@@ -96,12 +98,12 @@ zypper doesn't see Flatpak apps, so the updater checks them separately with
 apps installed for all users with `sudo flatpak update --system` (through the
 password dialog, one prompt), then your own apps with `flatpak update --user`
 (no password). Notifications include both. Turn it off in
-**Settings › Preferences… › Flatpak**. The button is hidden when Flatpak isn't
+**the menu (⋮) › Preferences… › Flatpak**. The button is hidden when Flatpak isn't
 installed.
 
 ## Preferences: system tray and notifications
 
-**Settings › Preferences… › System tray:**
+**the menu (⋮) › Preferences… › System tray:**
 
 - **Keep running in the system tray**: closing the window keeps the app in the
   tray; click the icon to open it, or use its menu (Open, Check for Updates,
@@ -143,7 +145,7 @@ doesn't fit, nothing is changed and the updater offers to:
   snapshot are always kept.
 - open **Disk Space & Snapshots**, or **Update Anyway**.
 
-**Settings › Disk Space & Snapshots** (also in Preferences) has:
+**the menu (⋮) › Disk Space & Snapshots** (also in Preferences) has:
 
 - whether to check before updates, and whether to free up space automatically
   instead of asking;
@@ -238,8 +240,9 @@ overwrite it. If `XDG_DATA_HOME` is set, the file is stored there instead of
 ## Run without installing
 
 ```bash
-sudo zypper install python3-qt6
+sudo zypper install python3-qt6 kf6-kirigami-imports kf6-qqc2-desktop-style kirigami-addons6 qt6-declarative-imports
 python3 tumbleweed_updater.py
+python3 -m unittest discover -s tests     # the tests
 ```
 
 ## Security and command behavior
