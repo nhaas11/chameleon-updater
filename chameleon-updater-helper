@@ -15,6 +15,15 @@ It does only these jobs, with checked arguments:
                                  runs without root too
   fix-duplicates NEVRA ...       remove those leftover entries from the rpm database only, when that is
                                  safe (no scripts, every file also belongs to the version that stays)
+  repo-add --alias A --name N --url U --priority P [--no-refresh] [--disabled]
+           [--key FILE --fingerprint FPR ...]
+                                 import the signing key the user approved (only if FILE holds exactly the
+                                 keys with those fingerprints), add the repository and refresh it
+  repo-modify ALIAS [--enable|--disable] [--refresh|--no-refresh] [--priority P] [--name N]
+  repo-remove ALIAS ...
+  repo-refresh [--force] [ALIAS ...]   refresh the given repositories (all when none are given)
+  key-import FILE --fingerprint FPR ...  import a signing key the user approved
+  key-remove gpg-pubkey-XXXXXXXX-XXXXXXXX ...
 
 Exit code 75 from update means "not enough free space"; the line starting with SPACE_MARKER says how much.
 """
@@ -35,8 +44,17 @@ GIB = 1024 ** 3
 MARGIN = 1 * GIB          # room left over after the update
 JOURNAL_SIZE = "200M"
 
-# zypper arguments the GUI may pass (nothing else, so this helper can't run arbitrary zypper commands)
-ZYPPER_ALLOWED = {"--non-interactive", "--no-color", "dup", "update", "--auto-agree-with-licenses"}
+# zypper arguments the GUI may pass (nothing else, so this helper can't run arbitrary zypper commands);
+# "--from ALIAS" is checked separately (only with dup, and only an existing repository)
+ZYPPER_ALLOWED = {"--non-interactive", "--no-color", "dup", "update", "--auto-agree-with-licenses",
+                  "--allow-vendor-change"}
+GPG = "/usr/bin/gpg"
+RPMKEYS = "/usr/bin/rpmkeys"
+ALIAS = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+@-]{0,99}$")
+URL = re.compile(r"^(https?|ftps?|file|dir)://\S{1,1000}$")
+FINGERPRINT = re.compile(r"^[0-9A-F]{40}$|^[0-9A-F]{64}$")
+KEY_PACKAGE = re.compile(r"^gpg-pubkey-([0-9a-f]{8})-([0-9a-f]{8})$")
+MAX_KEY_FILE = 1024 * 1024
 
 CONFIG_KEYS = {
     "NUMBER_LIMIT": re.compile(r"^\d{1,3}(-\d{1,3})?$"),
@@ -318,9 +336,17 @@ def cmd_update(args):
         return 2
     split = args.index("--")
     options, zypper_args = args[:split], args[split + 1:]
+    plain = list(zypper_args)
+    if "--from" in plain:           # switching packages to one repository: dup --from ALIAS only
+        at = plain.index("--from")
+        source = plain[at + 1] if at + 1 < len(plain) else ""
+        del plain[at:at + 2]
+        if "dup" not in plain or source not in repo_aliases():
+            say("Refusing these update arguments.")
+            return 2
     if any(o not in ("--check", "--no-check", "--auto-free") for o in options) \
-            or any(a not in ZYPPER_ALLOWED for a in zypper_args) \
-            or not ({"dup", "update"} & set(zypper_args)):
+            or any(a not in ZYPPER_ALLOWED for a in plain) \
+            or not ({"dup", "update"} & set(plain)):
         say("Refusing these update arguments.")
         return 2
     check = "--no-check" not in options
@@ -330,6 +356,11 @@ def cmd_update(args):
         dry = [ZYPPER, "--non-interactive", sub, "--dry-run"]
         if "--auto-agree-with-licenses" in zypper_args:
             dry.append("--auto-agree-with-licenses")
+        if "--from" in zypper_args:
+            at = zypper_args.index("--from")
+            dry += ["--from", zypper_args[at + 1]]
+        if "--allow-vendor-change" in zypper_args:
+            dry.append("--allow-vendor-change")
         env = dict(os.environ, LC_ALL="C.UTF-8", LANG="C.UTF-8")
         code, out, err = capture(dry, env=env)
         download, cached, extra = parse_sizes(out)
@@ -429,6 +460,210 @@ def cmd_fix_duplicates(args):
     return code
 
 
+# ---------------------------------------------------------------- repositories and signing keys
+
+def repo_aliases():
+    """The aliases of the configured repositories."""
+    import xml.etree.ElementTree as ET
+    code, out, _ = capture([ZYPPER, "--non-interactive", "--xmlout", "repos"])
+    if code != 0:
+        return set()
+    try:
+        return {r.get("alias") for r in ET.fromstring(out).iter("repo") if r.get("alias")}
+    except ET.ParseError:
+        return set()
+
+
+def plain_text(value, limit=200):
+    """A repository name: printable, one line, not starting with "-"."""
+    return bool(value) and len(value) <= limit and value.isprintable() and not value.startswith("-")
+
+
+def priority_ok(value):
+    return value.isdigit() and 1 <= int(value) <= 200
+
+
+def key_fingerprints(path):
+    """The primary-key fingerprints in a key file (gpg reads it without touching any keyring), or None."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as home:
+        code, out, _ = capture([GPG, "--homedir", home, "--batch", "--show-keys", "--with-colons", path])
+    if code != 0:
+        return None
+    found, after_pub = [], False
+    for line in out.splitlines():
+        fields = line.split(":")
+        if fields[0] == "pub":
+            after_pub = True
+        elif fields[0] == "fpr" and after_pub and len(fields) > 9:
+            found.append(fields[9].upper())
+            after_pub = False
+        elif fields[0] in ("sub", "uid"):
+            after_pub = False
+    return found
+
+
+def import_key(path, fingerprints):
+    """Import a key file into rpm's keyring, but only when it holds exactly the keys the user approved.
+    The file is copied first, so what is checked is what is imported."""
+    import shutil
+    import tempfile
+    if not fingerprints or any(not FINGERPRINT.match(f) for f in fingerprints):
+        say("Refusing: give the approved key fingerprints.")
+        return 2
+    try:
+        if os.path.getsize(path) > MAX_KEY_FILE:
+            say("Refusing: that file is too big to be a signing key.")
+            return 2
+    except OSError as e:
+        say(f"Can't read the key file: {e}")
+        return 1
+    with tempfile.TemporaryDirectory() as work:
+        copy = os.path.join(work, "key.asc")
+        shutil.copyfile(path, copy)
+        found = key_fingerprints(copy)
+        if not found:
+            say("That file doesn't hold a signing key.")
+            return 1
+        if sorted(found) != sorted(set(fingerprints)):
+            say("Refusing: the key file doesn't hold exactly the keys you approved.")
+            return 1
+        return run([RPMKEYS, "--import", copy])
+
+
+def parse_options(args, flags, valued):
+    """Split "--flag" and "--option value" arguments; "--fingerprint" may repeat. None if any is unknown."""
+    options, rest, i = {"--fingerprint": []}, [], 0
+    while i < len(args):
+        a = args[i]
+        if a in flags:
+            options[a] = True
+        elif a in valued:
+            if i + 1 >= len(args):
+                return None, None
+            if a == "--fingerprint":
+                options[a].append(args[i + 1].upper())
+            else:
+                options[a] = args[i + 1]
+            i += 1
+        elif a.startswith("-"):
+            return None, None
+        else:
+            rest.append(a)
+        i += 1
+    return options, rest
+
+
+def cmd_repo_add(args):
+    options, rest = parse_options(args, {"--no-refresh", "--disabled"},
+                                  {"--alias", "--name", "--url", "--priority", "--key", "--fingerprint"})
+    if options is None or rest:
+        say("Refusing these repository arguments.")
+        return 2
+    alias, name = options.get("--alias", ""), options.get("--name", "")
+    url, priority = options.get("--url", ""), options.get("--priority", "99")
+    if not ALIAS.match(alias) or not plain_text(name) or not URL.match(url) or not priority_ok(priority):
+        say("Refusing these repository settings (alias, name, address or priority).")
+        return 2
+    if alias in repo_aliases():
+        say(f"A repository called {alias} already exists.")
+        return 1
+    if options.get("--key"):
+        say("Importing the signing key you approved...")
+        code = import_key(options["--key"], options["--fingerprint"])
+        if code != 0:
+            return code
+    command = [ZYPPER, "--non-interactive", "addrepo", "--priority", priority, "--name", name]
+    command.append("--no-refresh" if options.get("--no-refresh") else "--refresh")
+    if options.get("--disabled"):
+        command.append("--disable")
+    code = run(command + [url, alias])
+    if code != 0 or options.get("--disabled"):
+        return code
+    say("\nDownloading the repository's package list...")
+    return run([ZYPPER, "--non-interactive", "refresh", alias])
+
+
+def cmd_repo_modify(args):
+    options, rest = parse_options(args, {"--enable", "--disable", "--refresh", "--no-refresh"},
+                                  {"--priority", "--name"})
+    if options is None or len(rest) != 1:
+        say("Usage: repo-modify ALIAS [--enable|--disable] [--refresh|--no-refresh] [--priority P] [--name N]")
+        return 2
+    alias = rest[0]
+    if alias not in repo_aliases():
+        say(f"There's no repository called {alias}.")
+        return 1
+    if (options.get("--enable") and options.get("--disable")) \
+            or (options.get("--refresh") and options.get("--no-refresh")):
+        return 2
+    command = [ZYPPER, "--non-interactive", "modifyrepo"]
+    for flag in ("--enable", "--disable", "--refresh", "--no-refresh"):
+        if options.get(flag):
+            command.append(flag)
+    if "--priority" in options:
+        if not priority_ok(options["--priority"]):
+            say("The priority must be a whole number from 1 to 200.")
+            return 2
+        command += ["--priority", options["--priority"]]
+    if "--name" in options:
+        if not plain_text(options["--name"]):
+            say("Refusing that name.")
+            return 2
+        command += ["--name", options["--name"]]
+    if len(command) == 3:
+        say("Nothing to change.")
+        return 0
+    code = run(command + [alias])
+    if code == 0 and options.get("--enable"):
+        say("\nDownloading the repository's package list...")
+        code = run([ZYPPER, "--non-interactive", "refresh", alias])
+    return code
+
+
+def cmd_repo_remove(args):
+    known = repo_aliases()
+    if not args or any(a not in known for a in args):
+        say("Refusing: give the aliases of existing repositories.")
+        return 2
+    return run([ZYPPER, "--non-interactive", "removerepo"] + args)
+
+
+def cmd_repo_refresh(args):
+    force = "--force" in args
+    aliases = [a for a in args if a != "--force"]
+    if aliases and any(a not in repo_aliases() for a in aliases):
+        say("Refusing: give the aliases of existing repositories.")
+        return 2
+    return run([ZYPPER, "--non-interactive", "refresh"] + (["--force"] if force else []) + aliases)
+
+
+def cmd_key_import(args):
+    options, rest = parse_options(args, set(), {"--fingerprint"})
+    if options is None or len(rest) != 1:
+        say("Usage: key-import FILE --fingerprint FPR ...")
+        return 2
+    return import_key(rest[0], options["--fingerprint"])
+
+
+def cmd_key_remove(args):
+    if not args or any(not KEY_PACKAGE.match(a) for a in args):
+        say("Refusing: give key names like gpg-pubkey-1234abcd-5678ef90.")
+        return 2
+    installed = set(rpm_lines(["-q", "gpg-pubkey", "--qf", "%{NAME}-%{VERSION}-%{RELEASE}\\n"]))
+    missing = [a for a in args if a not in installed]
+    if missing:
+        say("Not installed: " + ", ".join(missing))
+        return 1
+    code = 0
+    for name in args:
+        result = run([RPM, "-e", name])
+        if result != 0 and os.path.exists(RPMKEYS):     # rpm 4.20+ with a keystore rpm -e can't reach
+            result = run([RPMKEYS, "--delete", KEY_PACKAGE.match(name).group(1)])
+        code = result or code
+    return code
+
+
 def main(argv):
     if argv[:1] == ["duplicates"]:
         return cmd_duplicates(argv[1:])     # only reads the rpm database: no root needed
@@ -439,7 +674,9 @@ def main(argv):
         print(__doc__)
         return 2
     jobs = {"status": cmd_status, "set-config": cmd_set_config, "delete": cmd_delete,
-            "free-space": cmd_free_space, "update": cmd_update, "fix-duplicates": cmd_fix_duplicates}
+            "free-space": cmd_free_space, "update": cmd_update, "fix-duplicates": cmd_fix_duplicates,
+            "repo-add": cmd_repo_add, "repo-modify": cmd_repo_modify, "repo-remove": cmd_repo_remove,
+            "repo-refresh": cmd_repo_refresh, "key-import": cmd_key_import, "key-remove": cmd_key_remove}
     job = jobs.get(argv[0])
     if not job:
         print(__doc__)

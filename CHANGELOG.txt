@@ -1,6 +1,28 @@
 Chameleon Updater Change Log
 ============================
 
+Beta .90
+--------
+- New Repositories tab: every repository with who provides it (openSUSE, a
+  community project on the Build Service, or a third party), its priority
+  and whether it's enabled and refreshed automatically. Add a well-known
+  repository (Packman, NVIDIA, Chameleon Tweaks, Visual Studio Code, Google
+  Chrome) with the right address for your openSUSE version, or any address;
+  edit its name, priority, enabled and auto-refresh; remove it; refresh the
+  selected ones.
+- Before a repository is added, its signing key is shown with owner and
+  fingerprint. For the well-known repositories the app says whether it's
+  the key it expects and warns if it isn't. Only a key you approve is
+  imported.
+- Switch Packages to It: replaces installed packages with a repository's
+  versions (zypper dup --from ... --allow-vendor-change), as Packman needs
+  for the full codecs. It runs like an update, with the free-space check,
+  license and dependency-problem questions. Offered right after adding
+  Packman.
+- New Signing Keys tab: the keys rpm trusts, openSUSE's and SUSE's first.
+  Import a key from a file or a web address, or remove keys (with a warning
+  for openSUSE and SUSE keys).
+
 Beta .13
 --------
 - Leftover package entries: when an update is interrupted (for example rpm

@@ -6,12 +6,16 @@ from __future__ import annotations
 import html
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 
@@ -24,9 +28,12 @@ try:
         QCheckBox,
         QDialog,
         QDialogButtonBox,
+        QFileDialog,
+        QFormLayout,
         QFrame,
         QHBoxLayout,
         QLabel,
+        QLineEdit,
         QMainWindow,
         QMessageBox,
         QPlainTextEdit,
@@ -57,7 +64,7 @@ except ImportError:
 
 
 GENERIC_APP_NAME = "Chameleon Updater"
-VERSION = "Beta .13"
+VERSION = "Beta .90"
 ANSI_ESCAPE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 TABLE_RULE = re.compile(r"^-+(\+-+)+\s*$")       # the ---+----+--- line under a zypper table's header
 
@@ -1036,6 +1043,887 @@ class SpaceDialog(QDialog):
             self.window.remove_unused_flatpaks()
 
 
+# ---------------------------------------------------------------- repositories and signing keys
+
+OPENSUSE_HOSTS = ("download.opensuse.org", "cdn.opensuse.org", "codecs.opensuse.org", "download.opensuse.net")
+MAX_KEY_SIZE = 1024 * 1024
+# Fingerprints of the presets' signing keys, checked 2026-12-18: a downloaded key that differs is flagged.
+KNOWN_KEYS = {
+    "packman": "F8875B880D518B6B8C530D1345A1D0671ABD1AFB",
+    "nvidia": "2FB03195DECD49492BD1C17AB1D0D788DB27FD5A",
+    "chameleon": "611676EFF96C19592D495C386E6B682EF62E68A8",
+    "vscode": "BC528686B50D79E339D3721CEB3E94ADBE1229CF",
+    "chrome": "EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796",
+}
+
+
+def repo_kind(url: str) -> str:
+    """Who provides a repository, judged by its address."""
+    lower = url.lower()
+    if lower.startswith(("file:", "dir:", "cd:", "dvd:", "iso:", "hd:")):
+        return "On this computer"
+    host = re.sub(r"^[a-z0-9+.-]+://", "", lower).split("/", 1)[0].split("@")[-1].split(":")[0]
+    if host in OPENSUSE_HOSTS or host.endswith(".opensuse.org"):
+        return "Community (OBS)" if "/repositories/" in lower else "openSUSE"
+    return "Third party"
+
+
+def list_repositories() -> list[dict] | None:
+    """The configured repositories (zypper reads them without a password), or None if that failed."""
+    try:
+        result = subprocess.run(["zypper", "--non-interactive", "--xmlout", "repos", "--details"],
+                                capture_output=True, text=True, timeout=60,
+                                env=dict(os.environ, LC_ALL="C.UTF-8"))
+        root = ET.fromstring(result.stdout)
+    except (OSError, subprocess.TimeoutExpired, ET.ParseError):
+        return None
+    repos = []
+    for r in root.iter("repo"):
+        url_element = r.find("url")
+        try:
+            priority = int(r.get("priority", "99"))
+        except ValueError:
+            priority = 99
+        repos.append({
+            "alias": r.get("alias", ""), "name": r.get("name") or r.get("alias", ""),
+            "url": (url_element.text or "").strip() if url_element is not None else "",
+            "priority": priority, "enabled": r.get("enabled") == "1", "autorefresh": r.get("autorefresh") == "1",
+            "gpgcheck": r.get("gpgcheck", "1") == "1",
+        })
+    return repos
+
+
+def list_keys() -> list[dict]:
+    """The signing keys rpm trusts (gpg-pubkey entries: VERSION is the short key ID, RELEASE the creation
+    time in hex)."""
+    try:
+        result = subprocess.run(["rpm", "-q", "gpg-pubkey", "--qf", "%{NAME}-%{VERSION}-%{RELEASE}\\t%{VERSION}\\t"
+                                 "%{RELEASE}\\t%{PACKAGER}\\n"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    keys = []
+    for line in result.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 4 or not parts[0].startswith("gpg-pubkey-"):
+            continue
+        try:
+            created = datetime.fromtimestamp(int(parts[2], 16)).strftime("%Y-%m-%d")
+        except (ValueError, OverflowError, OSError):
+            created = ""
+        keys.append({"package": parts[0], "id": parts[1].lower(), "created": created, "owner": parts[3]})
+    return keys
+
+
+def key_is_openSUSE(owner: str) -> bool:
+    """openSUSE's and SUSE's own keys (an OBS project's key, "home:... OBS Project", is a community one)."""
+    lower = owner.lower()
+    return ("opensuse" in lower or "suse" in lower) and "obs project" not in lower
+
+
+def describe_key_file(path: str) -> list[dict] | None:
+    """The keys in a key file: fingerprint, owner, created, expires. gpg reads the file without touching any
+    keyring. None if it isn't a key file."""
+    gpg = shutil.which("gpg") or shutil.which("gpg2")
+    if not gpg:
+        return None
+    with tempfile.TemporaryDirectory() as home:
+        try:
+            result = subprocess.run([gpg, "--homedir", home, "--batch", "--show-keys", "--with-colons", path],
+                                    capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    if result.returncode != 0:
+        return None
+    keys: list[dict] = []
+    current: dict | None = None
+    want_fingerprint = False
+
+    def day(stamp: str) -> str:
+        return datetime.fromtimestamp(int(stamp)).strftime("%Y-%m-%d") if stamp.isdigit() else ""
+
+    for line in result.stdout.splitlines():
+        fields = line.split(":")
+        if fields[0] == "pub":
+            current = {"fingerprint": "", "owner": "", "created": day(fields[5]), "expires": day(fields[6])}
+            keys.append(current)
+            want_fingerprint = True
+        elif fields[0] == "fpr" and want_fingerprint and current is not None and len(fields) > 9:
+            current["fingerprint"] = fields[9].upper()
+            want_fingerprint = False
+        elif fields[0] == "uid" and current is not None and not current["owner"] and len(fields) > 9:
+            current["owner"] = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), fields[9])
+            want_fingerprint = False
+        elif fields[0] == "sub":
+            want_fingerprint = False
+    return [k for k in keys if k["fingerprint"]] or None
+
+
+def expand_repo_variables(url: str, os_info: dict[str, str]) -> str:
+    """zypper's $releasever and $basearch, for downloading a key from the address."""
+    version = os_info.get("VERSION_ID", "")
+    machine = platform.machine()
+    for name, value in (("releasever", version), ("basearch", machine), ("arch", machine)):
+        url = url.replace("${" + name + "}", value).replace("$" + name, value)
+    return url
+
+
+def download_key(url: str) -> bytes:
+    request = urllib.request.Request(url, headers={"User-Agent": "Chameleon-Updater"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        data = response.read(MAX_KEY_SIZE + 1)
+    if len(data) > MAX_KEY_SIZE:
+        raise ValueError("the file is too big to be a signing key")
+    return data
+
+
+def group_fingerprint(fingerprint: str) -> str:
+    return " ".join(fingerprint[i:i + 4] for i in range(0, len(fingerprint), 4))
+
+
+def repo_presets(os_info: dict[str, str], platform_key: str) -> list[dict]:
+    """Well-known repositories, with addresses for this openSUSE version."""
+    searchable = " ".join(os_info.get(k, "") for k in ("ID", "ID_LIKE", "NAME", "PRETTY_NAME")).lower()
+    slowroll = "slowroll" in searchable
+    leap = platform_key == "leap"
+    folder = "openSUSE_Slowroll" if slowroll else "openSUSE_Leap_$releasever" if leap else "openSUSE_Tumbleweed"
+    presets = [
+        {"id": "packman", "title": "Packman (multimedia codecs)", "alias": "packman", "name": "Packman",
+         "url": f"https://ftp.fau.de/packman/suse/{folder}/", "priority": 90, "match": "/packman/suse/",
+         "switch": True,
+         "about": "Video and audio codecs and players that openSUSE can't ship (full FFmpeg, GStreamer plugins, "
+                  "VLC with all codecs). Its priority is set to 90 so its versions win over openSUSE's. After "
+                  "adding it, switch your installed packages to Packman so the codec versions are used."},
+        {"id": "nvidia", "title": "NVIDIA graphics drivers", "alias": "nvidia", "name": "NVIDIA",
+         "url": "https://download.nvidia.com/opensuse/" + ("leap/$releasever" if leap else "tumbleweed"),
+         "priority": 99, "match": "download.nvidia.com/opensuse",
+         "about": "NVIDIA's own driver packages for GeForce and RTX cards. After adding it, install the driver "
+                  "package that fits your card (openSUSE's NVIDIA wiki page explains which). NVIDIA's packages "
+                  "come with NVIDIA's license, which updates ask you to accept."},
+        {"id": "chameleon", "title": "Chameleon Tweaks (this app's family)", "alias": "home_nhaas1234_ChameleonTweaks",
+         "name": "Chameleon Tweaks", "priority": 99, "match": "/home:/nhaas1234:/ChameleonTweaks/",
+         "url": f"https://download.opensuse.org/repositories/home:/nhaas1234:/ChameleonTweaks/{folder}/",
+         "about": "Chameleon Updater and the other Chameleon apps, built on the openSUSE Build Service."},
+        {"id": "vscode", "title": "Visual Studio Code (Microsoft)", "alias": "vscode", "name": "Visual Studio Code",
+         "url": "https://packages.microsoft.com/yumrepos/vscode", "priority": 99,
+         "key_url": "https://packages.microsoft.com/keys/microsoft.asc", "match": "packages.microsoft.com/yumrepos/vscode",
+         "about": "Microsoft's code editor. After adding it, install the package \"code\"."},
+    ]
+    if platform.machine() == "x86_64":
+        presets.append(
+            {"id": "chrome", "title": "Google Chrome", "alias": "google-chrome", "name": "Google Chrome",
+             "url": "https://dl.google.com/linux/chrome/rpm/stable/x86_64", "priority": 99,
+             "key_url": "https://dl.google.com/linux/linux_signing_key.pub", "match": "dl.google.com/linux/chrome",
+             "about": "Google's web browser. After adding it, install the package \"google-chrome-stable\"."})
+    return presets
+
+
+def alias_from_name(name: str) -> str:
+    alias = re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip()).strip("-._").lower()
+    return alias[:60] or "repository"
+
+
+class RepoEditDialog(QDialog):
+    """Change one repository: name, on or off, automatic refresh, priority."""
+
+    def __init__(self, parent: QWidget, repo: dict) -> None:
+        super().__init__(parent)
+        self.repo = repo
+        self.setWindowTitle(f"Edit {repo['name']}")
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.name_edit = QLineEdit(repo["name"])
+        form.addRow("Name:", self.name_edit)
+        address = QLabel(html.escape(repo["url"]))
+        address.setWordWrap(True)
+        address.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        form.addRow("Address:", address)
+        form.addRow("Alias:", QLabel(html.escape(repo["alias"])))
+        self.priority_spin = QSpinBox()
+        self.priority_spin.setRange(1, 200)
+        self.priority_spin.setValue(repo["priority"])
+        form.addRow("Priority:", self.priority_spin)
+        layout.addLayout(form)
+        self.enabled_box = QCheckBox("Use this repository (enabled)")
+        self.enabled_box.setChecked(repo["enabled"])
+        self.refresh_box = QCheckBox("Refresh it automatically")
+        self.refresh_box.setChecked(repo["autorefresh"])
+        layout.addWidget(self.enabled_box)
+        layout.addWidget(self.refresh_box)
+        hint = QLabel("A lower priority number wins: when two repositories offer the same package, it comes from "
+                      "the one with the lower number. 99 is normal; Packman is usually 90 so its codec versions "
+                      "win.")
+        hint.setWordWrap(True)
+        hint.setObjectName("Muted")
+        layout.addWidget(hint)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def changes(self) -> list[str]:
+        """repo-modify arguments for what was changed."""
+        args = []
+        if self.enabled_box.isChecked() != self.repo["enabled"]:
+            args.append("--enable" if self.enabled_box.isChecked() else "--disable")
+        if self.refresh_box.isChecked() != self.repo["autorefresh"]:
+            args.append("--refresh" if self.refresh_box.isChecked() else "--no-refresh")
+        if self.priority_spin.value() != self.repo["priority"]:
+            args += ["--priority", str(self.priority_spin.value())]
+        name = self.name_edit.text().strip()
+        if name and name != self.repo["name"]:
+            args += ["--name", name]
+        return args
+
+
+class RepoAddDialog(QDialog):
+    """Add a repository: a well-known one, or any address."""
+
+    def __init__(self, parent: QWidget, presets: list[dict], existing: list[dict]) -> None:
+        super().__init__(parent)
+        self.presets = presets
+        self.existing = existing
+        self.setWindowTitle("Add a Repository")
+        self.setMinimumWidth(640)
+        layout = QVBoxLayout(self)
+        choose = QHBoxLayout()
+        choose.addWidget(QLabel("Repository:"))
+        self.preset_combo = QComboBox()
+        for preset in presets:
+            self.preset_combo.addItem(preset["title"])
+        self.preset_combo.addItem("Another repository (enter its address)")
+        choose.addWidget(self.preset_combo, 1)
+        layout.addLayout(choose)
+        self.about = QLabel()
+        self.about.setWordWrap(True)
+        self.about.setObjectName("Muted")
+        layout.addWidget(self.about)
+        form = QFormLayout()
+        self.name_edit = QLineEdit()
+        self.alias_edit = QLineEdit()
+        self.url_edit = QLineEdit()
+        self.url_edit.setPlaceholderText("https://…")
+        self.key_edit = QLineEdit()
+        self.key_edit.setPlaceholderText("Leave empty to use the repository's own key (repodata/repomd.xml.key)")
+        self.priority_spin = QSpinBox()
+        self.priority_spin.setRange(1, 200)
+        form.addRow("Name:", self.name_edit)
+        form.addRow("Alias (short name):", self.alias_edit)
+        form.addRow("Address:", self.url_edit)
+        form.addRow("Signing key address:", self.key_edit)
+        form.addRow("Priority:", self.priority_spin)
+        layout.addLayout(form)
+        self.refresh_box = QCheckBox("Refresh it automatically")
+        self.refresh_box.setChecked(True)
+        layout.addWidget(self.refresh_box)
+        self.warning = QLabel()
+        self.warning.setWordWrap(True)
+        self.warning.setStyleSheet("color:#fbbf24")
+        layout.addWidget(self.warning)
+        hint = QLabel("Packages from a repository are installed with administrator rights, so add only repositories "
+                      "from people you trust. Before anything is added you see its signing key and decide whether "
+                      "to trust it.")
+        hint.setWordWrap(True)
+        hint.setObjectName("Muted")
+        layout.addWidget(hint)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Next…")
+        self.buttons.accepted.connect(self._check)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+        self.alias_touched = False
+        self.alias_edit.textEdited.connect(lambda _t: setattr(self, "alias_touched", True))
+        self.name_edit.textEdited.connect(self._name_edited)
+        self.url_edit.textChanged.connect(self._show_warning)
+        self.preset_combo.currentIndexChanged.connect(self._preset_chosen)
+        self._preset_chosen(0)
+
+    def preset(self) -> dict | None:
+        index = self.preset_combo.currentIndex()
+        return self.presets[index] if index < len(self.presets) else None
+
+    def _preset_chosen(self, _index: int) -> None:
+        preset = self.preset()
+        custom = preset is None
+        for widget in (self.alias_edit, self.url_edit, self.key_edit):
+            widget.setReadOnly(not custom)
+        if custom:
+            self.about.setText("Enter the repository's address, as its website gives it for openSUSE. Addresses may "
+                               "use $releasever for the openSUSE version.")
+            for widget in (self.name_edit, self.alias_edit, self.url_edit, self.key_edit):
+                widget.clear()
+            self.priority_spin.setValue(99)
+            self.alias_touched = False
+        else:
+            self.about.setText(preset["about"])
+            self.name_edit.setText(preset["name"])
+            self.alias_edit.setText(preset["alias"])
+            self.url_edit.setText(preset["url"])
+            self.key_edit.setText(preset.get("key_url", ""))
+            self.priority_spin.setValue(preset["priority"])
+        self._show_warning()
+
+    def _name_edited(self, text: str) -> None:
+        if self.preset() is None and not self.alias_touched:
+            self.alias_edit.setText(alias_from_name(text))
+
+    def already_added(self) -> dict | None:
+        preset = self.preset()
+        url = self.url_edit.text().strip().rstrip("/").lower()
+        for repo in self.existing:
+            repo_url = repo["url"].rstrip("/").lower()
+            if (preset and preset["match"].lower() in repo_url) or (url and repo_url == url):
+                return repo
+        return None
+
+    def _show_warning(self) -> None:
+        repo = self.already_added()
+        self.warning.setText(f"Already added as \"{repo['name']}\" ({repo['alias']})." if repo else "")
+
+    def _check(self) -> None:
+        name, alias = self.name_edit.text().strip(), self.alias_edit.text().strip()
+        url = self.url_edit.text().strip()
+        problem = ""
+        if not name or name.startswith("-") or not name.isprintable():
+            problem = "Give the repository a name."
+        elif not re.match(r"^[A-Za-z0-9][A-Za-z0-9._:+@-]{0,99}$", alias):
+            problem = "The alias may contain letters, digits and . _ - : + @ (no spaces)."
+        elif any(r["alias"] == alias for r in self.existing):
+            problem = f"A repository with the alias {alias} already exists."
+        elif not re.match(r"^(https?|ftps?)://\S+$", url):
+            problem = "The address must start with https:// (or http:// or ftp://)."
+        if problem:
+            QMessageBox.warning(self, "Add a Repository", problem)
+            return
+        repo = self.already_added()
+        if repo:
+            answer = QMessageBox.question(
+                self, "Add it again?", f"This repository seems to be added already, as \"{repo['name']}\". Two "
+                "copies of a repository slow down every update. Add it anyway?",
+                QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.Cancel)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self.accept()
+
+    def values(self) -> dict:
+        preset = self.preset() or {}
+        url = self.url_edit.text().strip()
+        return {"name": self.name_edit.text().strip(), "alias": self.alias_edit.text().strip(), "url": url,
+                "key_url": self.key_edit.text().strip(), "priority": self.priority_spin.value(),
+                "autorefresh": self.refresh_box.isChecked(), "preset": preset.get("id"),
+                "switch": bool(preset.get("switch"))}
+
+
+def table(headers: list[str], stretch: int) -> QTableWidget:
+    widget = QTableWidget(0, len(headers))
+    widget.setHorizontalHeaderLabels(headers)
+    widget.verticalHeader().setVisible(False)
+    widget.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    widget.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    widget.setAlternatingRowColors(True)
+    widget.horizontalHeader().setSectionResizeMode(stretch, QHeaderView.ResizeMode.Stretch)
+    return widget
+
+
+class RepositoriesTab(QWidget):
+    """The Repositories tab: see, add, change, remove and refresh repositories. Changes run in the
+    administrator helper, in the main window's log."""
+
+    def __init__(self, window: "UpdaterWindow") -> None:
+        super().__init__()
+        self.window = window
+        self.repos: list[dict] = []
+        self.loaded = False
+        self.key_dir: tempfile.TemporaryDirectory | None = None
+        layout = QVBoxLayout(self)
+        intro = QLabel("Where your software comes from. openSUSE's own repositories come with the system; "
+                       "others, such as Packman for multimedia codecs or NVIDIA for graphics drivers, are run "
+                       "by other people.")
+        intro.setWordWrap(True)
+        intro.setObjectName("Muted")
+        layout.addWidget(intro)
+        self.table = table(["Name", "Provided by", "Priority", "Enabled", "Auto-refresh", "Address"], 5)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.itemSelectionChanged.connect(self._selection_changed)
+        self.table.itemDoubleClicked.connect(lambda _item: self.edit())
+        layout.addWidget(self.table, 1)
+        self.status = QLabel()
+        self.status.setObjectName("Muted")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        row = QHBoxLayout()
+        self.add_button = QPushButton("Add…")
+        self.add_button.clicked.connect(self.add)
+        self.edit_button = QPushButton("Edit…")
+        self.edit_button.setToolTip("Name, priority, on or off, automatic refresh")
+        self.edit_button.clicked.connect(self.edit)
+        self.remove_button = QPushButton("Remove…")
+        self.remove_button.clicked.connect(self.remove)
+        self.refresh_button = QPushButton("Refresh Selected")
+        self.refresh_button.setToolTip("Download the selected repositories' package lists again")
+        self.refresh_button.clicked.connect(self.refresh)
+        self.switch_button = QPushButton("Switch Packages to It…")
+        self.switch_button.setToolTip("Replace installed packages with this repository's versions "
+                                      "(zypper dup --from … --allow-vendor-change), as Packman needs")
+        self.switch_button.clicked.connect(lambda: self.switch())
+        self.reload_button = QPushButton("Reload List")
+        self.reload_button.clicked.connect(self.load)
+        for button in (self.add_button, self.edit_button, self.remove_button, self.refresh_button, self.switch_button):
+            row.addWidget(button)
+        row.addStretch()
+        row.addWidget(self.reload_button)
+        layout.addLayout(row)
+        self.set_enabled(True)
+
+    # ---------------------------------------------------------------- the list
+
+    def load(self) -> None:
+        repos = list_repositories()
+        self.loaded = True
+        if repos is None:
+            self.status.setText("Couldn't read the repositories (zypper may be busy). Press Reload List to try again.")
+            return
+        self.repos = sorted(repos, key=lambda r: (not r["enabled"], r["priority"], r["name"].lower()))
+        self.table.setRowCount(len(self.repos))
+        for i, repo in enumerate(self.repos):
+            kind = repo_kind(repo["url"])
+            cells = [repo["name"], kind, str(repo["priority"]), "Yes" if repo["enabled"] else "No",
+                     "Yes" if repo["autorefresh"] else "No", repo["url"]]
+            for c, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setToolTip(f"Alias: {repo['alias']}\n{repo['url']}"
+                                + ("" if repo["gpgcheck"] else "\nSignature checks are OFF for this repository."))
+                if not repo["enabled"]:
+                    item.setForeground(QColor("#6b7280"))
+                elif c == 1 and kind == "Third party":
+                    item.setForeground(QColor("#fbbf24"))
+                elif c == 1 and kind == "Community (OBS)":
+                    item.setForeground(QColor("#93c5fd"))
+                if c == 2:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.table.setItem(i, c, item)
+        self.table.resizeColumnsToContents()
+        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        enabled = sum(r["enabled"] for r in self.repos)
+        others = sum(r["enabled"] and repo_kind(r["url"]) != "openSUSE" for r in self.repos)
+        unsigned = [r["name"] for r in self.repos if r["enabled"] and not r["gpgcheck"]]
+        text = f"{len(self.repos)} repositories, {enabled} enabled ({others} not from openSUSE)."
+        if unsigned:
+            text += " Signature checks are off for: " + ", ".join(unsigned) + "."
+        self.status.setText(text)
+        self._selection_changed()
+
+    def selected(self) -> list[dict]:
+        rows = sorted({index.row() for index in self.table.selectionModel().selectedRows()})
+        return [self.repos[r] for r in rows if r < len(self.repos)]
+
+    def set_enabled(self, enabled: bool) -> None:
+        self.idle = enabled
+        self.add_button.setEnabled(enabled)
+        self.reload_button.setEnabled(enabled)
+        self._selection_changed()
+
+    def _selection_changed(self) -> None:
+        chosen = self.selected()
+        idle = getattr(self, "idle", True)
+        self.edit_button.setEnabled(idle and len(chosen) == 1)
+        self.remove_button.setEnabled(idle and bool(chosen))
+        self.refresh_button.setEnabled(idle and bool(chosen) and all(r["enabled"] for r in chosen))
+        self.switch_button.setEnabled(idle and len(chosen) == 1 and chosen[0]["enabled"])
+
+    def _run(self, arguments: list[str], action: str, shown: str, done: str) -> None:
+        """Run a helper job in the main log; reload the list when it ends."""
+        if self.window.busy():
+            return
+
+        def finished(code: int) -> None:
+            self._drop_key_file()
+            self.load()
+            self.window.keys_tab.load()
+            if code == 0:
+                self.status.setText(done)
+            else:
+                self.status.setText(f"That didn't work (exit code {code}). The Updates tab shows what happened.")
+                self.window.main_tabs.setCurrentIndex(0)
+
+        if self.window.run_helper(arguments, action, shown):
+            self.window.after_finish = finished
+            self.status.setText(f"{action[0].upper()}{action[1:]}… (details on the Updates tab)")
+        else:
+            self._drop_key_file()
+
+    def _drop_key_file(self) -> None:
+        if self.key_dir:
+            self.key_dir.cleanup()
+            self.key_dir = None
+
+    # ---------------------------------------------------------------- jobs
+
+    def add(self) -> None:
+        if self.window.busy():
+            return
+        dialog = RepoAddDialog(self, repo_presets(self.window.os_info, self.window.platform), self.repos)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        values = dialog.values()
+        key_url = values["key_url"] or values["url"].rstrip("/") + "/repodata/repomd.xml.key"
+        key_url = expand_repo_variables(key_url, self.window.os_info)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            data, problem = download_key(key_url), ""
+        except (OSError, ValueError) as e:
+            data, problem = b"", str(getattr(e, "reason", "") or e)
+        finally:
+            QApplication.restoreOverrideCursor()
+        args = ["repo-add", "--alias", values["alias"], "--name", values["name"], "--url", values["url"],
+                "--priority", str(values["priority"])]
+        if not values["autorefresh"]:
+            args.append("--no-refresh")
+        shown = (f"sudo zypper addrepo --priority {values['priority']} --name {shlex.quote(values['name'])} "
+                 f"{'--refresh' if values['autorefresh'] else '--no-refresh'} {values['url']} {values['alias']}")
+        if data:
+            key_args = self._approve_key(data, values, key_url)
+            if key_args is None:
+                return
+            args += key_args
+            if key_args:
+                shown = "sudo rpmkeys --import <the key you approved> && " + shown
+        else:
+            answer = QMessageBox.warning(
+                self, "No signing key found",
+                f"Couldn't download the repository's signing key from\n{key_url}\n({problem}).\n\n"
+                "Without its key, zypper refuses the repository's packages until you import the key on the "
+                "Signing Keys tab. Add the repository anyway?",
+                QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.Cancel)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self._run(args, f"adding {values['name']}", shown, f"Added {values['name']}.")
+        if values["switch"] and self.window.after_finish:
+            previous = self.window.after_finish
+
+            def then_offer(code: int) -> None:
+                if previous:
+                    previous(code)
+                if code == 0:
+                    QTimer.singleShot(0, lambda: self.switch(values["alias"], just_added=True))
+            self.window.after_finish = then_offer
+
+    def _approve_key(self, data: bytes, values: dict, key_url: str) -> list[str] | None:
+        """Show the downloaded key and ask whether to trust it. Returns helper arguments ([] when rpm trusts
+        the key already), or None when the user said no."""
+        self._drop_key_file()
+        self.key_dir = tempfile.TemporaryDirectory(prefix="chameleon-updater-key-")
+        path = os.path.join(self.key_dir.name, "key.asc")
+        with open(path, "wb") as f:
+            f.write(data)
+        keys = describe_key_file(path)
+        if not keys:
+            self._drop_key_file()
+            QMessageBox.warning(self, "Not a signing key", f"The file at\n{key_url}\nisn't a signing key. Nothing "
+                                "was changed.")
+            return None
+        trusted = {k["id"] for k in list_keys()}
+        if all(k["fingerprint"][-8:].lower() in trusted for k in keys):
+            self._drop_key_file()
+            return []
+        expected = KNOWN_KEYS.get(values.get("preset") or "")
+        lines = []
+        for k in keys:
+            lines.append(f"{k['owner'] or '(no name)'}\nFingerprint: {group_fingerprint(k['fingerprint'])}\n"
+                         f"Created {k['created'] or '?'}"
+                         + (f", expires {k['expires']}" if k["expires"] else ", doesn't expire"))
+        text = (f"\"{values['name']}\" signs its packages with this key:\n\n" + "\n\n".join(lines) + "\n\n")
+        icon = QMessageBox.Icon.Question
+        default = QMessageBox.StandardButton.Yes
+        if expected and any(k["fingerprint"] == expected for k in keys):
+            text += "This is the key this app expects for this repository.\n\n"
+        elif expected:
+            text += ("WARNING: this is NOT the key this app expects for this repository "
+                     f"({group_fingerprint(expected)}). Someone may have changed the download, or the repository "
+                     "changed its key. Don't trust it unless the repository's website shows this fingerprint.\n\n")
+            icon, default = QMessageBox.Icon.Warning, QMessageBox.StandardButton.No
+        else:
+            text += ("Compare the fingerprint with the one on the repository's website. Trust it only if you trust "
+                     "the people who run this repository: their packages will be installed with administrator "
+                     "rights.\n\n")
+        text += "Trust this key and add the repository?"
+        box = QMessageBox(icon, "Trust this signing key?", text,
+                          QMessageBox.StandardButton.No | QMessageBox.StandardButton.Yes, self)
+        box.button(QMessageBox.StandardButton.Yes).setText("Trust and Add")
+        box.button(QMessageBox.StandardButton.No).setText("Cancel")
+        box.setDefaultButton(default)
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            self._drop_key_file()
+            return None
+        args = ["--key", path]
+        for k in keys:
+            args += ["--fingerprint", k["fingerprint"]]
+        return args
+
+    def edit(self) -> None:
+        chosen = self.selected()
+        if len(chosen) != 1 or self.window.busy():
+            return
+        repo = chosen[0]
+        dialog = RepoEditDialog(self, repo)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        changes = dialog.changes()
+        if not changes:
+            return
+        if "--disable" in changes and repo_kind(repo["url"]) == "openSUSE":
+            answer = QMessageBox.warning(
+                self, "Turn off an openSUSE repository?",
+                f"\"{repo['name']}\" is one of openSUSE's own repositories. Without it you may miss updates or "
+                "security fixes. Turn it off anyway?",
+                QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.Cancel)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self._run(["repo-modify", repo["alias"]] + changes, f"changing {repo['name']}",
+                  "sudo zypper modifyrepo " + shlex.join(changes) + " " + repo["alias"], f"Saved {repo['name']}.")
+
+    def remove(self) -> None:
+        chosen = self.selected()
+        if not chosen or self.window.busy():
+            return
+        names = "\n".join(f"  {r['name']} ({r['url']})" for r in chosen)
+        text = f"Remove these repositories?\n\n{names}\n\nInstalled packages stay installed, but get no more updates from them."
+        if any(repo_kind(r["url"]) == "openSUSE" for r in chosen):
+            text += ("\n\nOne of them is openSUSE's own repository: without it the system misses updates. To stop "
+                     "using it for a while, turn it off with Edit instead.")
+        answer = QMessageBox.warning(self, "Remove repositories?", text,
+                                     QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes,
+                                     QMessageBox.StandardButton.Cancel)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        aliases = [r["alias"] for r in chosen]
+        self._run(["repo-remove"] + aliases, "removing repositories", "sudo zypper removerepo " + " ".join(aliases),
+                  f"Removed {', '.join(r['name'] for r in chosen)}.")
+
+    def refresh(self) -> None:
+        chosen = self.selected()
+        if not chosen or self.window.busy():
+            return
+        aliases = [r["alias"] for r in chosen]
+        self._run(["repo-refresh", "--force"] + aliases, "refreshing repositories",
+                  "sudo zypper refresh --force " + " ".join(aliases), "Refreshed.")
+
+    def switch(self, alias: str | None = None, just_added: bool = False) -> None:
+        if alias is None:
+            chosen = self.selected()
+            if len(chosen) != 1:
+                return
+            repo = chosen[0]
+        else:
+            repo = next((r for r in self.repos if r["alias"] == alias), None)
+            if not repo:
+                return
+        if self.window.busy():
+            return
+        intro = (f"\"{repo['name']}\" was added.\n\nSwitch your installed packages to it now? " if just_added
+                 else f"Switch installed packages to \"{repo['name']}\"? ")
+        answer = QMessageBox.question(
+            self, "Switch packages?",
+            intro + "Every installed package this repository also offers is replaced by its version, even when "
+            "that version comes from another vendor. For Packman this is what makes the full codecs work.\n\n"
+            f"Command: sudo zypper dup --from {repo['alias']} --allow-vendor-change\n\n"
+            "You see the result on the Updates tab. Save your work first.",
+            QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes,
+            QMessageBox.StandardButton.Yes if just_added else QMessageBox.StandardButton.Cancel)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.window.main_tabs.setCurrentIndex(0)
+        self.window.start_switch(repo["alias"])
+
+
+class KeysTab(QWidget):
+    """The Signing Keys tab: the keys rpm trusts to check packages; import and remove them."""
+
+    def __init__(self, window: "UpdaterWindow") -> None:
+        super().__init__()
+        self.window = window
+        self.keys: list[dict] = []
+        self.loaded = False
+        self.key_dir: tempfile.TemporaryDirectory | None = None
+        self.idle = True
+        layout = QVBoxLayout(self)
+        intro = QLabel("Every package is signed. zypper installs packages only when a key in this list made the "
+                       "signature, so each key here is someone you trust to install software on this computer.")
+        intro.setWordWrap(True)
+        intro.setObjectName("Muted")
+        layout.addWidget(intro)
+        self.table = table(["Owner", "Key ID", "Created", ""], 0)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.itemSelectionChanged.connect(self._selection_changed)
+        layout.addWidget(self.table, 1)
+        self.status = QLabel()
+        self.status.setObjectName("Muted")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        row = QHBoxLayout()
+        self.file_button = QPushButton("Import from File…")
+        self.file_button.clicked.connect(self.import_file)
+        self.url_button = QPushButton("Import from Web Address…")
+        self.url_button.clicked.connect(self.import_url)
+        self.remove_button = QPushButton("Remove…")
+        self.remove_button.clicked.connect(self.remove)
+        self.reload_button = QPushButton("Reload List")
+        self.reload_button.clicked.connect(self.load)
+        for button in (self.file_button, self.url_button, self.remove_button):
+            row.addWidget(button)
+        row.addStretch()
+        row.addWidget(self.reload_button)
+        layout.addLayout(row)
+        self._selection_changed()
+
+    def load(self) -> None:
+        self.loaded = True
+        self.keys = sorted(list_keys(), key=lambda k: (not key_is_openSUSE(k["owner"]), k["owner"].lower()))
+        self.table.setRowCount(len(self.keys))
+        for i, key in enumerate(self.keys):
+            system = key_is_openSUSE(key["owner"])
+            cells = [key["owner"], key["id"], key["created"], "openSUSE / SUSE" if system else ""]
+            for c, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setToolTip(key["package"])
+                if system:
+                    item.setForeground(QColor("#9ca3af"))
+                self.table.setItem(i, c, item)
+        self.table.resizeColumnsToContents()
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        others = sum(not key_is_openSUSE(k["owner"]) for k in self.keys)
+        self.status.setText(f"{len(self.keys)} trusted keys, {others} not from openSUSE or SUSE.")
+        self._selection_changed()
+
+    def selected(self) -> list[dict]:
+        rows = sorted({index.row() for index in self.table.selectionModel().selectedRows()})
+        return [self.keys[r] for r in rows if r < len(self.keys)]
+
+    def set_enabled(self, enabled: bool) -> None:
+        self.idle = enabled
+        for button in (self.file_button, self.url_button, self.reload_button):
+            button.setEnabled(enabled)
+        self._selection_changed()
+
+    def _selection_changed(self) -> None:
+        self.remove_button.setEnabled(self.idle and bool(self.selected()))
+
+    def _drop_key_file(self) -> None:
+        if self.key_dir:
+            self.key_dir.cleanup()
+            self.key_dir = None
+
+    def _run(self, arguments: list[str], action: str, shown: str, done: str) -> None:
+        def finished(code: int) -> None:
+            self._drop_key_file()
+            self.load()
+            if code == 0:
+                self.status.setText(done)
+            else:
+                self.status.setText(f"That didn't work (exit code {code}). The Updates tab shows what happened.")
+                self.window.main_tabs.setCurrentIndex(0)
+
+        if self.window.run_helper(arguments, action, shown):
+            self.window.after_finish = finished
+        else:
+            self._drop_key_file()
+
+    def import_file(self) -> None:
+        if self.window.busy():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Import a Signing Key", str(Path.home()),
+                                              "Key files (*.asc *.key *.pub *.gpg);;All files (*)")
+        if not path:
+            return
+        try:
+            if os.path.getsize(path) > MAX_KEY_SIZE:
+                raise ValueError("the file is too big to be a signing key")
+            data = Path(path).read_bytes()
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "Import a Signing Key", f"Couldn't read {path}: {e}")
+            return
+        self._import(data, Path(path).name)
+
+    def import_url(self) -> None:
+        if self.window.busy():
+            return
+        url, ok = QInputDialog.getText(self, "Import a Signing Key", "The key's web address (https://…):")
+        url = url.strip()
+        if not ok or not url:
+            return
+        if not re.match(r"^https?://\S+$", url):
+            QMessageBox.warning(self, "Import a Signing Key", "The address must start with https://.")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            data, problem = download_key(url), ""
+        except (OSError, ValueError) as e:
+            data, problem = b"", str(getattr(e, "reason", "") or e)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not data:
+            QMessageBox.warning(self, "Import a Signing Key", f"Couldn't download {url}: {problem}")
+            return
+        self._import(data, url)
+
+    def _import(self, data: bytes, source: str) -> None:
+        self._drop_key_file()
+        self.key_dir = tempfile.TemporaryDirectory(prefix="chameleon-updater-key-")
+        path = os.path.join(self.key_dir.name, "key.asc")
+        with open(path, "wb") as f:
+            f.write(data)
+        keys = describe_key_file(path)
+        if not keys:
+            self._drop_key_file()
+            QMessageBox.warning(self, "Not a signing key", f"{source} isn't a signing key. Nothing was changed.")
+            return
+        trusted = {k["id"] for k in self.keys or list_keys()}
+        new = [k for k in keys if k["fingerprint"][-8:].lower() not in trusted]
+        if not new:
+            self._drop_key_file()
+            QMessageBox.information(self, "Already trusted", "This key is in the list already.")
+            return
+        lines = [f"{k['owner'] or '(no name)'}\nFingerprint: {group_fingerprint(k['fingerprint'])}\nCreated "
+                 f"{k['created'] or '?'}" + (f", expires {k['expires']}" if k["expires"] else ", doesn't expire")
+                 for k in keys]
+        box = QMessageBox(QMessageBox.Icon.Question, "Trust this signing key?",
+                          f"{source} holds:\n\n" + "\n\n".join(lines) + "\n\nCompare the fingerprint with the one "
+                          "its owner publishes. Packages signed with a trusted key are installed without "
+                          "questions.\n\nTrust this key?",
+                          QMessageBox.StandardButton.No | QMessageBox.StandardButton.Yes, self)
+        box.button(QMessageBox.StandardButton.Yes).setText("Trust")
+        box.button(QMessageBox.StandardButton.No).setText("Cancel")
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            self._drop_key_file()
+            return
+        args = ["key-import", path]
+        for k in keys:
+            args += ["--fingerprint", k["fingerprint"]]
+        self._run(args, "importing a signing key", "sudo rpmkeys --import " + shlex.quote(source),
+                  f"Imported the key of {keys[0]['owner'] or 'this key'}.")
+
+    def remove(self) -> None:
+        chosen = self.selected()
+        if not chosen or self.window.busy():
+            return
+        names = "\n".join(f"  {k['owner']} ({k['id']})" for k in chosen)
+        text = (f"Stop trusting these keys?\n\n{names}\n\nPackages signed with them can no longer be installed or "
+                "updated, and repositories signed with them stop refreshing, until you import the key again.")
+        icon = QMessageBox.Icon.Question
+        if any(key_is_openSUSE(k["owner"]) for k in chosen):
+            text += ("\n\nWARNING: one of them is an openSUSE or SUSE key. Without it, openSUSE's own updates "
+                     "can't be installed.")
+            icon = QMessageBox.Icon.Warning
+        box = QMessageBox(icon, "Remove signing keys?", text,
+                          QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes, self)
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return
+        packages = [k["package"] for k in chosen]
+        self._run(["key-remove"] + packages, "removing signing keys", "sudo rpm -e " + " ".join(packages),
+                  "Removed.")
+
+
 class UpdaterWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -1043,6 +1931,8 @@ class UpdaterWindow(QMainWindow):
         self.action_name = ""
         self.pending_upgrade = False
         self.after_success = None       # called once when the running command succeeds
+        self.after_finish = None        # called once with the exit code when the running command ends
+        self.upgrade_from: str | None = None    # "Switch Packages to It": zypper dup --from this repository
         self.interactive = False        # the running zypper reads answers from us (not --non-interactive)
         self.prompt_pending = False     # a question of zypper's is being answered
         self.solver_answers: list[tuple[str, str]] = []   # (problem, solution text) chosen before the rerun
@@ -1300,6 +2190,20 @@ class UpdaterWindow(QMainWindow):
             info_layout.addWidget(widget, 1)
         layout.addWidget(info_card)
 
+        self.main_tabs = QTabWidget()
+        updates_page = QWidget()
+        updates_layout = QVBoxLayout(updates_page)
+        updates_layout.setContentsMargins(12, 14, 12, 12)
+        updates_layout.setSpacing(14)
+        self.main_tabs.addTab(updates_page, "Updates")
+        self.repos_tab = RepositoriesTab(self)
+        self.keys_tab = KeysTab(self)
+        self.main_tabs.addTab(self.repos_tab, "Repositories")
+        self.main_tabs.addTab(self.keys_tab, "Signing Keys")
+        self.main_tabs.currentChanged.connect(self._tab_shown)
+        layout.addWidget(self.main_tabs, 1)
+        outer_layout, layout = layout, updates_layout
+
         controls = QHBoxLayout()
         self.check_button = QPushButton("Check for Updates")
         self.check_button.clicked.connect(self.check_updates)
@@ -1340,6 +2244,7 @@ class UpdaterWindow(QMainWindow):
         self.output.setFont(mono)
         self.output.setPlaceholderText("Update information will appear here.")
         layout.addWidget(self.output, 1)
+        layout = outer_layout
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 1)
@@ -1365,6 +2270,26 @@ class UpdaterWindow(QMainWindow):
         layout.addLayout(footer)
 
         self.setCentralWidget(root)
+
+    def _tab_shown(self, index: int) -> None:
+        """The Repositories and Signing Keys lists are read the first time their tab is opened."""
+        page = self.main_tabs.widget(index)
+        if page in (self.repos_tab, self.keys_tab) and not page.loaded and not self.busy(quiet=True):
+            page.load()
+
+    def busy(self, quiet: bool = False) -> bool:
+        """True (and says so, unless quiet) while a command runs: zypper allows one at a time."""
+        if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
+            if not quiet:
+                QMessageBox.information(self, self.app_name, "Wait until the running operation has finished.")
+            return True
+        return False
+
+    def start_switch(self, alias: str) -> None:
+        """Replace installed packages with one repository's versions (zypper dup --from ALIAS
+        --allow-vendor-change), through the same steps as an update: space check, licenses, problems."""
+        self.upgrade_from = alias
+        self._start_upgrade()
 
     def _apply_style(self) -> None:
         self.setStyleSheet(
@@ -1405,6 +2330,20 @@ class UpdaterWindow(QMainWindow):
             QMenuBar::item:selected, QMenu::item:selected { background: #374151; }
             QMenu { background: #1f2937; color: #e5e7eb; border: 1px solid #374151; }
             QDialog { background: #111827; }
+            QTabWidget::pane { border: 1px solid #374151; border-radius: 8px; top: -1px; }
+            QTabBar::tab {
+                background: #1f2937; color: #9ca3af; border: 1px solid #374151; border-bottom: 0;
+                padding: 7px 16px; margin-right: 2px; border-top-left-radius: 7px; border-top-right-radius: 7px;
+            }
+            QTabBar::tab:selected { background: #111827; color: #f9fafb; font-weight: 600; }
+            QTableWidget {
+                background: #030712; alternate-background-color: #0b1220; border: 1px solid #374151;
+                gridline-color: #1f2937; selection-background-color: #0f766e;
+            }
+            QHeaderView::section { background: #1f2937; color: #d1d5db; border: 0; padding: 5px; }
+            QLineEdit, QSpinBox, QComboBox {
+                background: #030712; border: 1px solid #4b5563; border-radius: 5px; padding: 4px; color: #f9fafb;
+            }
             """
         )
 
@@ -1438,6 +2377,8 @@ class UpdaterWindow(QMainWindow):
             self.progress.setValue(1)
 
     def _set_buttons(self, enabled: bool) -> None:
+        self.repos_tab.set_enabled(enabled)
+        self.keys_tab.set_enabled(enabled)
         self.check_button.setEnabled(enabled)
         self.refresh_button.setEnabled(enabled)
         self.upgrade_button.setEnabled(
@@ -1565,6 +2506,11 @@ class UpdaterWindow(QMainWindow):
         self._read_output()
         self._set_busy(False)
         self._show_drive_space()
+        if self.after_finish:
+            finish, self.after_finish = self.after_finish, None
+            QTimer.singleShot(0, lambda: finish(exit_code))
+        if self.action_name == "upgrading" and exit_code in (0, 102, 103):
+            self.upgrade_from = None        # a switch is done; the next update is a normal one
         now = datetime.now().strftime("%b %d, %Y at %I:%M %p")
 
         # zypper uses informational success codes in addition to zero:
@@ -1949,6 +2895,7 @@ class UpdaterWindow(QMainWindow):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
+        self.upgrade_from = None
         self._start_upgrade()
 
     def _offer_license_retry(self) -> None:
@@ -2032,6 +2979,11 @@ class UpdaterWindow(QMainWindow):
         args = ["/usr/bin/zypper", "--non-interactive", subcommand]
         if self.license_checkbox.isChecked():
             args.append("--auto-agree-with-licenses")
+        if self.upgrade_from:
+            # switch installed packages to one repository: dup on Leap too
+            args[2] = "dup"
+            args += ["--from", self.upgrade_from, "--allow-vendor-change"]
+            command = command.replace(f" {subcommand}", " dup", 1) + f" --from {self.upgrade_from} --allow-vendor-change"
         if interactive:
             # zypper asks its questions and reads the answers from standard input (see _check_prompt)
             args[args.index("--non-interactive")] = "--no-color"

@@ -28,6 +28,9 @@ version in the System card.
   shows a notification when updates are available (see below)
 - Checks that an update **fits on the system drive** before installing it, and
   manages **snapshots** and free space (see below)
+- **Repositories** and **Signing Keys** tabs: add, remove, prioritize and
+  refresh repositories such as Packman or NVIDIA, switch packages to a
+  repository, and manage the keys rpm trusts (see below)
 
 ## Install
 
@@ -162,10 +165,44 @@ These steps run in `/usr/libexec/tumbleweed-updater/chameleon-updater-helper`
 through `pkexec`. Its polkit action, `tech.gumshoe.chameleon-updater.helper`,
 asks for the administrator password and remembers it for a few minutes. The
 helper accepts only these jobs; for updates it runs zypper only with `dup` or
-`update` and the options the app uses.
+`update` and the options the app uses (`--from` only with `dup` and an existing
+repository).
 
 Your home folder is often on the same drive. If freeing up system space isn't
 enough, look for large files there (for example with Filelight).
+
+## Repositories and signing keys
+
+The **Repositories** tab lists every repository with who provides it
+(openSUSE, a community project on the openSUSE Build Service, or a third
+party), its priority, and whether it's enabled and refreshed automatically.
+Reading the list needs no password.
+
+- **Add…**: well-known repositories with the right address for your openSUSE
+  version (Packman, NVIDIA, Chameleon Tweaks, Visual Studio Code, Google
+  Chrome on x86_64), or any address. The app downloads the repository's
+  signing key and shows its owner and fingerprint before anything is added;
+  for the well-known repositories it also says whether the key is the one it
+  expects, and warns if it isn't. Only a key you approve is imported
+  (`rpmkeys --import`), then `zypper addrepo` and `zypper refresh` run.
+  After adding Packman it offers to switch your packages to it.
+- **Edit…** (or double-click): name, priority (a lower number wins; 99 is
+  normal), enabled, automatic refresh (`zypper modifyrepo`).
+- **Remove…** (`zypper removerepo`), **Refresh Selected**
+  (`zypper refresh --force`).
+- **Switch Packages to It…**: `zypper dup --from ALIAS --allow-vendor-change`,
+  run like an update (free-space check, licenses, dependency problems).
+
+Turning off or removing one of openSUSE's own repositories asks first.
+
+The **Signing Keys** tab lists the keys rpm trusts to check packages
+(`gpg-pubkey` entries), openSUSE's and SUSE's own first. Import a key from a
+file or a web address (you see its fingerprint first), or remove keys; removing
+an openSUSE or SUSE key warns that openSUSE's own updates would stop.
+
+Changes run in the administrator helper (below), and their output shows on
+the Updates tab. The helper imports a key only if the file holds exactly the
+keys you approved, and changes only repositories that exist.
 
 ## Leftover package entries
 

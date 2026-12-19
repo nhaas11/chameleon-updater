@@ -5,8 +5,8 @@
   <vendor>Gumshoe.Tech</vendor>
   <vendor_url>https://github.com/nhaas11/chameleon-updater</vendor_url>
   <action id="tech.gumshoe.chameleon-updater.helper">
-    <description>Install system updates and manage snapshots and disk space</description>
-    <message>Chameleon Updater needs your administrator password to update the system or manage snapshots</message>
+    <description>Install system updates, manage repositories and signing keys, snapshots and disk space</description>
+    <message>Chameleon Updater needs your administrator password to update the system or change its repositories, keys or snapshots</message>
     <icon_name>tumbleweed-updater</icon_name>
     <defaults>
       <allow_any>auth_admin</allow_any>
