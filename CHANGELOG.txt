@@ -1,6 +1,13 @@
 Chameleon Updater Change Log
 ============================
 
+Beta .91
+--------
+- More room for Update details: the System, Last checked, Updates and
+  System drive card is smaller (two lines each) and sits higher, the
+  margins are tighter, the license option shares a row with the Update
+  details heading, and the progress bar is a thin line again.
+
 Beta .90
 --------
 - New Repositories tab: every repository with who provides it (openSUSE, a

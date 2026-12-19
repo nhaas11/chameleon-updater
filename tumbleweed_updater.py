@@ -64,7 +64,7 @@ except ImportError:
 
 
 GENERIC_APP_NAME = "Chameleon Updater"
-VERSION = "Beta .90"
+VERSION = "Beta .91"
 ANSI_ESCAPE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 TABLE_RULE = re.compile(r"^-+(\+-+)+\s*$")       # the ---+----+--- line under a zypper table's header
 
@@ -2147,8 +2147,8 @@ class UpdaterWindow(QMainWindow):
         self._build_menu()
         root = QWidget()
         layout = QVBoxLayout(root)
-        layout.setContentsMargins(28, 24, 28, 24)
-        layout.setSpacing(16)
+        layout.setContentsMargins(20, 10, 20, 12)
+        layout.setSpacing(8)
 
         title_row = QHBoxLayout()
         title_group = QVBoxLayout()
@@ -2169,15 +2169,17 @@ class UpdaterWindow(QMainWindow):
         self.status_badge = QLabel("READY")
         self.status_badge.setObjectName("Badge")
         self.status_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title_row.addWidget(self.status_badge)
+        title_row.addWidget(self.status_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(title_row)
 
         info_card = QFrame()
         info_card.setObjectName("Card")
         info_layout = QHBoxLayout(info_card)
+        info_layout.setContentsMargins(12, 6, 12, 6)
+        info_layout.setSpacing(12)
         self.system_label = QLabel(
             f"<b>System</b><br>{html.escape(self.system_name)}"
-            f"<br><span style='color:#9ca3af'>Version {html.escape(self.system_version)}</span>"
+            f" <span style='color:#9ca3af'>{html.escape(self.system_version)}</span>"
         )
         self.last_check_label = QLabel("<b>Last checked</b><br>Not checked yet")
         self.update_count_label = QLabel("<b>Updates</b><br>Unknown")
@@ -2187,14 +2189,15 @@ class UpdaterWindow(QMainWindow):
         self._show_drive_space()
         for widget in (self.system_label, self.last_check_label, self.update_count_label, self.drive_label):
             widget.setTextFormat(Qt.TextFormat.RichText)
+            widget.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
             info_layout.addWidget(widget, 1)
         layout.addWidget(info_card)
 
         self.main_tabs = QTabWidget()
         updates_page = QWidget()
         updates_layout = QVBoxLayout(updates_page)
-        updates_layout.setContentsMargins(12, 14, 12, 12)
-        updates_layout.setSpacing(14)
+        updates_layout.setContentsMargins(10, 8, 10, 8)
+        updates_layout.setSpacing(8)
         self.main_tabs.addTab(updates_page, "Updates")
         self.repos_tab = RepositoriesTab(self)
         self.keys_tab = KeysTab(self)
@@ -2224,17 +2227,16 @@ class UpdaterWindow(QMainWindow):
         layout.addLayout(controls)
 
         options = QHBoxLayout()
+        output_label = QLabel("Update details")
+        output_label.setObjectName("SectionLabel")
+        options.addWidget(output_label)
+        options.addStretch()
         self.license_checkbox = QCheckBox("Automatically accept package license agreements")
         self.license_checkbox.setToolTip(
             "Adds --auto-agree-with-licenses. Leave this off if you want zypper to stop when a new license requires review."
         )
         options.addWidget(self.license_checkbox)
-        options.addStretch()
         layout.addLayout(options)
-
-        output_label = QLabel("Update details")
-        output_label.setObjectName("SectionLabel")
-        layout.addWidget(output_label)
 
         self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
@@ -2250,6 +2252,7 @@ class UpdaterWindow(QMainWindow):
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
         self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(5)
         layout.addWidget(self.progress)
 
         footer = QHBoxLayout()
@@ -2304,8 +2307,9 @@ class UpdaterWindow(QMainWindow):
             }
             QFrame#Card {
                 background: #1f2937; border: 1px solid #374151;
-                border-radius: 10px; padding: 10px;
+                border-radius: 10px; padding: 0px;
             }
+            QFrame#Card QLabel { background: transparent; }
             QPushButton {
                 background: #374151; border: 1px solid #4b5563; border-radius: 7px;
                 padding: 9px 16px; color: #f9fafb;
@@ -2646,7 +2650,7 @@ class UpdaterWindow(QMainWindow):
         colour = "#fca5a5" if low else "#9ca3af"
         self.drive_label.setText(
             f"<b>System drive</b><br>{human_size(free)} free"
-            f"<br><span style='color:{colour}'>{'Low on space' if low else 'of ' + human_size(total)}</span>")
+            f" <span style='color:{colour}'>{'(low on space)' if low else 'of ' + human_size(total)}</span>")
 
     def show_space_dialog(self, parent: QWidget | None = None) -> None:
         if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
@@ -2789,8 +2793,6 @@ class UpdaterWindow(QMainWindow):
             system = "System: up to date"
         else:
             system = f"System: {self.system_count}"
-        if self.system_stale:
-            system += "<br><span style='color:#fbbf24'>Repositories out of date: refresh them</span>"
         parts = [system]
         if flatpak_wanted():
             if self.flatpak_count is None:
@@ -2805,7 +2807,9 @@ class UpdaterWindow(QMainWindow):
             self.flatpak_button.setText(
                 f"Update Flatpak Apps ({self.flatpak_count})" if self.flatpak_count
                 else "Flatpak Apps Up to Date" if self.flatpak_count == 0 else "Update Flatpak Apps")
-        self.update_count_label.setText("<b>Updates</b><br>" + "<br>".join(parts))
+        stale = ("<br><span style='color:#fbbf24'>Repositories out of date: refresh them</span>"
+                 if self.system_stale else "")
+        self.update_count_label.setText("<b>Updates</b><br>" + " · ".join(parts) + stale)
         self._update_tray_tooltip()
         self._set_buttons(not (self.process and self.process.state() != QProcess.ProcessState.NotRunning))
         system_new = self.system_count if (self.system_count and not self.system_stale) else 0
