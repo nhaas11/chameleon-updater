@@ -19,6 +19,9 @@ sudo systemctl daemon-reload
 
 sudo rm -f /usr/bin/tumbleweed-updater
 sudo rm -f /usr/share/applications/tumbleweed-updater.desktop
+sudo rm -f /usr/share/applications/chameleon-updater-tv.desktop
+sudo rm -f /etc/xdg/autostart/chameleon-updater-tv-notice.desktop
+sudo rm -f /etc/polkit-1/rules.d/49-chameleon-updater.rules /var/lib/chameleon-updater/password-free-users
 sudo rm -f /usr/share/icons/hicolor/scalable/apps/tumbleweed-updater.svg
 sudo rm -f /usr/share/polkit-1/actions/tech.gumshoe.chameleon-updater.policy
 sudo rm -rf /usr/libexec/tumbleweed-updater

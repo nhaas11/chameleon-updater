@@ -20,7 +20,7 @@ from pathlib import Path
 
 try:
     from PyQt6.QtCore import (
-        QEventLoop, QFileSystemWatcher, QObject, QProcess, QProcessEnvironment, QSettings, Qt, QTimer, QUrl,
+        QEventLoop, QFileSystemWatcher, QMetaObject, QObject, QProcess, QProcessEnvironment, QSettings, Qt, QTimer, QUrl,
         pyqtProperty, pyqtSignal, pyqtSlot,
     )
     from PyQt6.QtGui import QIcon, QWindow
@@ -37,7 +37,7 @@ except ImportError:
 
 
 GENERIC_APP_NAME = "Chameleon Updater"
-VERSION = "Beta .92"
+VERSION = "Beta .93"
 ANSI_ESCAPE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 TABLE_RULE = re.compile(r"^-+(\+-+)+\s*$")       # the ---+----+--- line under a zypper table's header
 
@@ -384,6 +384,26 @@ def helper_path() -> str | None:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return None
+
+
+INSTALLER_NAME = "chameleon-updater-install"
+PASSWORD_FREE_FILE = Path("/var/lib/chameleon-updater/password-free-users")   # written by the helper
+
+
+def installer_path() -> str | None:
+    """The update installer, which polkit can let users run without a password. Only the installed copy: the
+    polkit action names its path."""
+    candidate = Path("/usr/libexec/tumbleweed-updater") / INSTALLER_NAME
+    return str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
+
+
+def password_free(path: Path = PASSWORD_FREE_FILE) -> bool:
+    """This user may install updates without a password (Preferences)."""
+    import getpass
+    try:
+        return getpass.getuser() in path.read_text(encoding="utf-8").split()
+    except (OSError, KeyError):
+        return False
 
 
 def human_size(n: float) -> str:
@@ -1990,8 +2010,40 @@ class Updater(QObject):
             "trayAvailable": tray, "tray": setting_bool("tray/enabled", False),
             "autostart": setting_bool("tray/autostart", False), "notify": setting_bool("tray/notify", True),
             "interval": setting_int("tray/interval_hours", 6, 1, 24), "trayText": tray_text,
+            "tvNotice": setting_bool("tv/notice", True), "inBigscreen": in_bigscreen(),
+            "passwordFreeAvailable": installer_path() is not None and helper_path() is not None,
             "driveText": f"{human_size(free)} free of {human_size(total)}",
         }
+
+    @pyqtProperty(bool, notify=changed)
+    def passwordFree(self) -> bool:
+        return password_free()
+
+    @pyqtSlot(bool)
+    def setPasswordFree(self, on: bool) -> None:
+        """Asks for the password once; the helper writes (or removes) the polkit rule for this user."""
+        helper = helper_path()
+        if on == password_free() or not helper or self.busy():
+            self.changed.emit()             # the switch shows the real state again
+            return
+        if not shutil.which("pkexec"):
+            self.notice.emit("pkexec is required for graphical administrator authentication.", "error")
+            self.changed.emit()
+            return
+        if on and not self.ask(
+                "Install updates without a password?",
+                "Anyone using this computer as you, at the computer itself, can then install system and app "
+                "updates without typing the administrator password: handy on a TV with a remote.\n\n"
+                "Only installing updates is allowed. Repositories, signing keys, snapshots and everything else "
+                "still ask for the password, and so does a connection over the network (SSH).\n\n"
+                "Updates that need a decision (a package conflict) still ask for the password.",
+                [("allow", "Allow")], default=None):
+            self.changed.emit()
+            return
+        self.after_finish = lambda _code: self.changed.emit()
+        self._run("/usr/bin/pkexec", [helper, "password-free", "on" if on else "off"],
+                  "changing the password setting",
+                  f"sudo chameleon-updater-helper password-free {'on' if on else 'off'}")
 
     @pyqtSlot("QVariantMap")
     def savePreferences(self, chosen: dict) -> None:
@@ -2004,6 +2056,7 @@ class Updater(QObject):
         store.setValue("tray/notify", bool(chosen.get("notify")))
         store.setValue("tray/interval_hours", max(1, min(24, int(chosen.get("interval", 6)))))
         store.setValue("flatpak/enabled", bool(chosen.get("flatpak")))
+        store.setValue("tv/notice", bool(chosen.get("tvNotice", True)))
         store.sync()
         self.apply_tray_settings()
         if self.system_count is not None:
@@ -2204,8 +2257,13 @@ class Updater(QObject):
             return
         steps = []
         if flatpak_installed_refs(flatpak, "--system"):
-            steps.append(("/usr/bin/pkexec", [flatpak, "update", "--system", "--noninteractive", "-y"],
-                          "sudo flatpak update --system --noninteractive -y"))
+            installer = installer_path()
+            if installer and password_free():
+                steps.append(("/usr/bin/pkexec", [installer, "flatpak"],
+                              "sudo flatpak update --system --noninteractive -y   (no password: allowed in Preferences)"))
+            else:
+                steps.append(("/usr/bin/pkexec", [flatpak, "update", "--system", "--noninteractive", "-y"],
+                              "sudo flatpak update --system --noninteractive -y"))
         if flatpak_installed_refs(flatpak, "--user"):
             steps.append((flatpak, ["update", "--user", "--noninteractive", "-y"],
                           "flatpak update --user --noninteractive -y"))
@@ -2216,7 +2274,8 @@ class Updater(QObject):
             self.notice.emit("pkexec is required for graphical administrator authentication.", "error")
             return
         commands = "\n".join(display for _program, _args, display in steps)
-        password = "\n\nApps installed for all users need your administrator password." if steps[0][0] == "/usr/bin/pkexec" else ""
+        password = "\n\nApps installed for all users need your administrator password." \
+            if steps[0][0] == "/usr/bin/pkexec" and steps[0][1][1:2] != ["flatpak"] else ""
         if self.ask("Update Flatpak apps?", f"This updates all Flatpak apps and runtimes.\n\nCommand:\n{commands}{password}",
                     [("update", "Update")], default=None):
             self.flatpak_steps = steps[1:]
@@ -2353,6 +2412,19 @@ class Updater(QObject):
         else:
             self.solver_answers = []
         helper = helper_path()
+        installer = installer_path()
+        if installer and password_free() and not interactive and not self.upgrade_from:
+            # no password (Preferences): the installer chooses zypper's arguments itself
+            if not space:
+                space = "skip" if not setting_bool("space/check", True) else \
+                    ("auto" if setting_bool("space/auto", False) else "check")
+            args = [installer, "system"] + {"check": [], "auto": ["--auto-free"], "skip": ["--no-check"]}[space]
+            if self._licenses:
+                args.append("--licenses")
+            if space != "skip":
+                command = "check free space, then " + command
+            self._run("/usr/bin/pkexec", args, "upgrading", command + "   (no password: allowed in Preferences)")
+            return
         if helper:
             # the helper checks the free space first (and can make room), then runs zypper itself
             if not space:
@@ -2449,8 +2521,533 @@ def quit_running_copy(server_name: str) -> int:
     return 3
 
 
-def qml_file() -> Path:
-    return Path(__file__).resolve().with_name("qml") / "Main.qml"
+def qml_file(name: str = "Main.qml") -> Path:
+    return Path(__file__).resolve().with_name("qml") / name
+
+
+# ---------------------------------------------------------------------- TV notice (Plasma Bigscreen)
+# Bigscreen has no system tray and shows no desktop notifications, so --tv-notice (started at login by
+# /etc/xdg/autostart) checks in the background and puts a small "Updates available" in a corner of the TV.
+
+BIGSCREEN_SHELL = "org.kde.plasma.bigscreen"
+TV_CHECK_HOURS = 3                  # the repositories are refreshed every 6 hours by the timer
+TV_RETRY_MINUTES = 5                # a video plays or the screen saver runs: try again later
+TV_REPEAT_HOURS = 24                # the same updates are mentioned again after a day
+
+
+def in_bigscreen(environ=os.environ) -> bool:
+    return (environ.get("PLASMA_DEFAULT_SHELL") == BIGSCREEN_SHELL
+            or environ.get("DESKTOP_SESSION", "").startswith("plasma-bigscreen"))
+
+
+def updates_text(system: int, flatpak: int) -> str:
+    """'3 system updates and 1 app update' (Flatpaks are the TV's apps)."""
+    parts = []
+    if system:
+        parts.append(f"{system} system update{'s' if system != 1 else ''}")
+    if flatpak:
+        parts.append(f"{flatpak} app update{'s' if flatpak != 1 else ''}")
+    return " and ".join(parts)
+
+
+def tv_notice_due(system: int, flatpak: int, last: dict, now: float) -> bool:
+    """Show the notice: there are updates, and more than were last shown or the last notice is a day old."""
+    if system + flatpak == 0:
+        return False
+    if system > last.get("system", 0) or flatpak > last.get("flatpak", 0):
+        return True
+    return now - last.get("time", 0) >= TV_REPEAT_HOURS * 3600
+
+
+def tv_last_notice() -> dict:
+    store = settings()
+    try:
+        return {"time": float(store.value("tv/last_time", 0)), "system": int(store.value("tv/last_system", 0)),
+                "flatpak": int(store.value("tv/last_flatpak", 0))}
+    except (TypeError, ValueError):
+        return {"time": 0.0, "system": 0, "flatpak": 0}
+
+
+def tv_save_notice(last: dict) -> None:
+    store = settings()
+    store.setValue("tv/last_time", last["time"])
+    store.setValue("tv/last_system", last["system"])
+    store.setValue("tv/last_flatpak", last["flatpak"])
+    store.sync()
+
+
+def screen_in_use() -> bool:
+    """Something keeps the screen on (a video plays, a game runs) or the screen saver shows: not now."""
+    try:
+        from PyQt6.QtDBus import QDBusArgument, QDBusConnection, QDBusInterface
+    except ImportError:
+        return False
+    bus = QDBusConnection.sessionBus()
+    policy = QDBusInterface("org.kde.Solid.PowerManagement", "/org/kde/Solid/PowerManagement/PolicyAgent",
+                            "org.kde.Solid.PowerManagement.PolicyAgent", bus)
+    if policy.isValid():
+        from PyQt6.QtCore import QMetaType
+        reply = policy.call("HasInhibition", QDBusArgument(4, QMetaType.Type.UInt.value))  # 4 = the screen
+        if reply.arguments() and reply.arguments()[0] is True:
+            # Bigscreen's own "keep the screen on" (on by default) is always there: then only apps count
+            if not bigscreen_keeps_screen_on() or app_inhibitions(list_inhibitions()):
+                return True
+    saver = QDBusInterface("org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver", bus)
+    if saver.isValid():
+        reply = saver.call("GetActive")
+        if reply.arguments() and reply.arguments()[0] is True:
+            return True
+    return media_playing(bus)
+
+
+def bigscreen_keeps_screen_on(config_dirs: list | None = None) -> bool:
+    """Plasma Bigscreen's setting (plasmabigscreenrc [General] pmInhibitionEnabled, true unless set): its home
+    screen keeps the screen on and the computer awake all the time."""
+    import configparser
+    if config_dirs is None:
+        config_dirs = [os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")]
+        config_dirs += (os.environ.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":")
+    for folder in config_dirs:      # the first file that sets it wins, as in KConfig
+        parser = configparser.ConfigParser(strict=False, interpolation=None)
+        try:
+            parser.read(Path(folder) / "plasmabigscreenrc", encoding="utf-8")
+        except (OSError, configparser.Error):
+            continue
+        if parser.has_option("General", "pmInhibitionEnabled"):
+            return parser.get("General", "pmInhibitionEnabled").strip().lower() in ("true", "1", "yes")
+    return True
+
+
+def list_inhibitions() -> list:
+    """PowerDevil's inhibitions: [[who, why], ...] (busctl, because PyQt's D-Bus can't unpack a(ss) simply)."""
+    try:
+        result = subprocess.run(["busctl", "--user", "--json=short", "call", "org.kde.Solid.PowerManagement",
+                                 "/org/kde/Solid/PowerManagement/PolicyAgent", "org.kde.Solid.PowerManagement.PolicyAgent",
+                                 "ListInhibitions"], capture_output=True, text=True, timeout=5)
+        return json.loads(result.stdout)["data"][0] if result.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, IndexError):
+        return []
+
+
+def app_inhibitions(inhibitions: list) -> list:
+    """Leave out the Plasma shell's own (Bigscreen's home screen holds one while its setting is on)."""
+    return [entry for entry in inhibitions
+            if entry and str(entry[0]).lower() not in ("plasmashell", "org.kde.plasmashell", "plasma-bigscreen")]
+
+
+def media_playing(bus) -> bool:
+    """A media player (Chrome, VacuumTube, Plank Stream…) says over MPRIS that it is playing, also music
+    with the screen allowed to turn off."""
+    from PyQt6.QtDBus import QDBusInterface
+    names = bus.interface().registeredServiceNames()
+    for name in (names.value() if hasattr(names, "value") else names) or []:
+        if not name.startswith("org.mpris.MediaPlayer2."):
+            continue
+        properties = QDBusInterface(name, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", bus)
+        properties.setTimeout(1000)
+        reply = properties.call("Get", "org.mpris.MediaPlayer2.Player", "PlaybackStatus")
+        status = reply.arguments()[0] if reply.arguments() else None
+        status = status.variant() if hasattr(status, "variant") else status
+        if status == "Playing":
+            return True
+    return False
+
+
+class TvNotice(QObject):
+    """Checks without administrator rights (zypper list-updates, flatpak remote-ls) and shows the notice."""
+
+    def __init__(self, first_check_seconds: int = 90) -> None:
+        super().__init__()
+        self.engine: QQmlApplicationEngine | None = None
+        self.window = None
+        self.process: QProcess | None = None
+        self.system = 0
+        self.flatpak = 0
+        self.pending = False
+        self.check_timer = QTimer(self)
+        self.check_timer.timeout.connect(self.check)
+        self.check_timer.start(TV_CHECK_HOURS * 3600 * 1000)
+        self.retry_timer = QTimer(self)
+        self.retry_timer.setSingleShot(True)
+        self.retry_timer.timeout.connect(self.show_if_due)
+        QTimer.singleShot(first_check_seconds * 1000, self.check)
+
+    def check(self) -> None:
+        if not setting_bool("tv/notice", True) or (self.process and self.process.state() != QProcess.ProcessState.NotRunning):
+            return
+        self._run("/usr/bin/zypper", ["--non-interactive", "list-updates"], self._zypper_done)
+
+    def _run(self, program: str, args: list, done) -> None:
+        process = QProcess(self)
+        environment = QProcessEnvironment.systemEnvironment()
+        environment.insert("LC_ALL", "C")
+        process.setProcessEnvironment(environment)
+        process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        process.finished.connect(lambda code, _status: done(code, bytes(process.readAll()).decode(errors="replace")))
+        process.finished.connect(process.deleteLater)
+        self.process = process
+        process.start(program, args)
+        if not process.waitForStarted(3000):
+            self.process = None
+            process.deleteLater()
+
+    def _zypper_done(self, code: int, text: str) -> None:
+        if code != 0:               # zypper is busy (an update runs) or failed: the next round checks again
+            self.process = None
+            return
+        self.system = count_table_rows(text)
+        if flatpak_wanted():
+            self._run(flatpak_path() or "flatpak", ["remote-ls", "--updates", "--columns=application,branch"],
+                      self._flatpak_done)
+        else:
+            self._flatpak_done(0, "")
+
+    def _flatpak_done(self, code: int, text: str) -> None:
+        self.process = None
+        self.flatpak = count_flatpak_updates(text) if code == 0 else 0
+        last = tv_last_notice()
+        if self.system < last["system"] or self.flatpak < last["flatpak"]:
+            # some were installed: count from here, so new ones are mentioned again
+            last["system"], last["flatpak"] = min(self.system, last["system"]), min(self.flatpak, last["flatpak"])
+            tv_save_notice(last)
+        self.pending = tv_notice_due(self.system, self.flatpak, last, time.time())
+        self.show_if_due()
+
+    def show_if_due(self) -> None:
+        if not self.pending or not setting_bool("tv/notice", True):
+            return
+        if screen_in_use():
+            try:        # test hook: seconds between tries
+                retry = int(os.environ.get("CHAMELEON_TV_NOTICE_RETRY", TV_RETRY_MINUTES * 60))
+            except ValueError:
+                retry = TV_RETRY_MINUTES * 60
+            self.retry_timer.start(retry * 1000)
+            return
+        self.pending = False
+        tv_save_notice({"time": time.time(), "system": self.system, "flatpak": self.flatpak})
+        verb = "is" if self.system + self.flatpak == 1 else "are"
+        self.show(f"{updates_text(self.system, self.flatpak)} {verb} ready. "
+                  "Open Update Now from Applications to install them.")
+
+    def show(self, message: str) -> None:
+        if self.window is None:
+            self.engine = QQmlApplicationEngine()
+            for name in ("TvNoticeLayer.qml", "TvNotice.qml"):      # layer-shell when it is installed
+                self.engine.load(QUrl.fromLocalFile(str(qml_file(name))))
+                if self.engine.rootObjects():
+                    break
+            if not self.engine.rootObjects():
+                print("The TV notice couldn't be loaded.", file=sys.stderr)
+                return
+            self.window = self.engine.rootObjects()[0]
+        self.window.setProperty("heading", "Updates available")
+        self.window.setProperty("message", message)
+        QMetaObject.invokeMethod(self.window, "present")
+
+
+def run_tv_notice(app: QApplication) -> int:
+    """--tv-notice: only in Plasma Bigscreen, one per user, and not when turned off in Preferences."""
+    forced = os.environ.get("CHAMELEON_TV_NOTICE_FORCE") == "1"         # test hook: any session
+    if not (in_bigscreen() or forced) or not setting_bool("tv/notice", True):
+        return 0
+    server_name = f"chameleon-updater-tv-{os.getuid()}"
+    other = QLocalSocket()
+    other.connectToServer(server_name)
+    if other.waitForConnected(500):
+        return 0
+    QLocalServer.removeServer(server_name)
+    server = QLocalServer()
+    server.listen(server_name)
+    app.setQuitOnLastWindowClosed(False)
+    try:
+        first = int(os.environ.get("CHAMELEON_TV_NOTICE_FIRST", "90"))   # test hook: seconds before the first check
+    except ValueError:
+        first = 90
+    notice = TvNotice(first)
+    app.tv_notice = (notice, server)        # kept alive with the app
+    return app.exec()
+
+
+# ---------------------------------------------------------------------- Update Now (TV)
+# tumbleweed-updater --tv (the "Update Now" tile): a full-screen page for the remote. It checks, installs the
+# updates with chameleon-updater-install (no password when allowed in Preferences), shows the progress, and
+# offers a restart. What needs a decision is left to the full window.
+
+ZYPPER_STEP = re.compile(r"\((\d+)/(\d+)\)")
+ZYPPER_ITEM = re.compile(r"(Retrieving|Installing|Removing)(?: package)?:?\s+(\S+)")
+
+
+def zypper_progress(line: str) -> tuple[str, int, int, str] | None:
+    """('Installing', 12, 15, 'name-1.2') from a zypper output line, or None."""
+    step, item = ZYPPER_STEP.search(line), ZYPPER_ITEM.search(line)
+    if not step or not item:
+        return None
+    return item.group(1), int(step.group(1)), int(step.group(2)), item.group(2)
+
+
+def progress_fraction(phase: str, done: int, total: int) -> float:
+    """Downloading is the first third of the bar, installing the rest."""
+    part = done / total if total else 0.0
+    return part / 3 if phase == "Retrieving" else 1 / 3 + 2 * part / 3
+
+
+class TvUpdate(QObject):
+    changed = pyqtSignal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._state, self._heading, self._message, self._detail = "checking", "", "", ""
+        self._progress = -1.0
+        self.system = self.flatpak = 0
+        self.steps: list = []
+        self.process: QProcess | None = None
+        self.output = ""
+        self.pending = ""
+        self.licenses = False
+        self.make_room = False
+        self.restart_needed = False
+        self.window = None
+        os_info = read_os_release()
+        self.platform = detect_platform(os_info)[0]
+        self.fake = os.environ.get("CHAMELEON_TV_FAKE")         # test hook: a script standing in for the commands
+
+    # ---------------------------------------------------------------- properties for the page
+    @pyqtProperty(str, notify=changed)
+    def state(self) -> str:
+        return self._state
+
+    @pyqtProperty(str, notify=changed)
+    def heading(self) -> str:
+        return self._heading
+
+    @pyqtProperty(str, notify=changed)
+    def message(self) -> str:
+        return self._message
+
+    @pyqtProperty(str, notify=changed)
+    def detail(self) -> str:
+        return self._detail
+
+    @pyqtProperty(float, notify=changed)
+    def progress(self) -> float:
+        return self._progress
+
+    def _show(self, state: str, heading: str, message: str = "", detail: str = "", progress: float = -1.0) -> None:
+        self._state, self._heading, self._message, self._detail, self._progress = state, heading, message, detail, progress
+        self.changed.emit()
+
+    # ---------------------------------------------------------------- running commands
+    def _start(self, kind: str, program: str, args: list, done) -> None:
+        if self.fake:
+            program, args = self.fake, [kind]
+        process = QProcess(self)
+        environment = QProcessEnvironment.systemEnvironment()
+        environment.insert("LC_ALL", "C")
+        process.setProcessEnvironment(environment)
+        process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.output, self.pending = "", ""
+        process.readyRead.connect(lambda: self._read(process))
+        process.finished.connect(lambda code, _status: self._finished(process, code, done))
+        self.process = process
+        process.start(program, args)
+
+    def _read(self, process: QProcess) -> None:
+        text = bytes(process.readAll()).decode(errors="replace")
+        self.output += text
+        self.pending += text.replace("\r", "\n")
+        *lines, self.pending = self.pending.split("\n")
+        for line in lines:
+            found = zypper_progress(line) if self._state == "updating" else None
+            if found:
+                phase, done, total, name = found
+                verb = {"Retrieving": "Downloading", "Installing": "Installing", "Removing": "Removing"}[phase]
+                self._detail = f"{verb} {done} of {total}: {name}"
+                self._progress = progress_fraction(phase, done, total)
+                self.changed.emit()
+
+    def _finished(self, process: QProcess, code: int, done) -> None:
+        self._read(process)
+        process.deleteLater()
+        self.process = None
+        done(code, self.output)
+
+    # ---------------------------------------------------------------- checking
+    @pyqtSlot()
+    def check(self) -> None:
+        self._show("checking", "Looking for updates…")
+        self._start("check-system", "/usr/bin/zypper", ["--non-interactive", "list-updates"], self._system_checked)
+
+    def _system_checked(self, code: int, text: str) -> None:
+        if code != 0:
+            self._show("failed", "Couldn't look for updates",
+                       "Another update may be running, or the network isn't ready. Try again in a moment.")
+            return
+        self.system = count_table_rows(text)
+        if flatpak_wanted():
+            self._start("check-flatpak", flatpak_path() or "flatpak",
+                        ["remote-ls", "--updates", "--columns=application,branch"], self._flatpak_checked)
+        else:
+            self._flatpak_checked(0, "")
+
+    def _flatpak_checked(self, code: int, text: str) -> None:
+        self.flatpak = count_flatpak_updates(text) if code == 0 else 0
+        if self.system + self.flatpak == 0:
+            self._show("none", "Everything is up to date", "There are no updates to install.")
+            return
+        verb = "is" if self.system + self.flatpak == 1 else "are"
+        note = "" if password_free() or self.fake else " You'll be asked for the administrator password."
+        self._show("ready", "Updates are ready",
+                   f"{updates_text(self.system, self.flatpak)} {verb} ready to install. This takes a few minutes: "
+                   f"don't turn off the TV while updating.{note}")
+
+    # ---------------------------------------------------------------- updating
+    def _system_step(self) -> tuple:
+        installer = installer_path()
+        if installer:
+            args = [installer, "system"] + (["--auto-free"] if self.make_room else []) \
+                + (["--licenses"] if self.licenses else [])
+        else:   # a source checkout: the helper (always asks for the password)
+            sub = "dup" if self.platform == "tumbleweed" else "update"
+            args = [helper_path() or HELPER_NAME, "update", "--check"] + (["--auto-free"] if self.make_room else []) \
+                + ["--", "--non-interactive", sub] + (["--auto-agree-with-licenses"] if self.licenses else [])
+        return ("system", "/usr/bin/pkexec", args)
+
+    def _flatpak_steps(self) -> list:
+        flatpak = flatpak_path()
+        if not flatpak or not self.flatpak or not flatpak_wanted():
+            return []
+        steps = []
+        if self.fake or flatpak_installed_refs(flatpak, "--system"):
+            installer = installer_path()
+            args = [installer, "flatpak"] if installer else [flatpak, "update", "--system", "--noninteractive", "-y"]
+            steps.append(("flatpak-system", "/usr/bin/pkexec", args))
+        if self.fake or flatpak_installed_refs(flatpak, "--user"):
+            steps.append(("flatpak-user", flatpak, ["update", "--user", "--noninteractive", "-y"]))
+        return steps
+
+    @pyqtSlot()
+    def updateNow(self) -> None:
+        if self.process:
+            return
+        self.restart_needed = False
+        self.steps = ([self._system_step()] if self.system else []) + self._flatpak_steps()
+        self._next_step()
+
+    @pyqtSlot()
+    def retryWithRoom(self) -> None:
+        self.make_room = True
+        self.updateNow()
+
+    @pyqtSlot()
+    def acceptLicenses(self) -> None:
+        self.licenses = True
+        self.updateNow()
+
+    def _next_step(self) -> None:
+        if not self.steps:
+            self._all_done()
+            return
+        kind, program, args = self.steps.pop(0)
+        heading = "Installing system updates…" if kind == "system" else "Updating apps…"
+        self._show("updating", heading, "Don't turn off the TV until this has finished.", "", -1.0)
+        self._start(kind, program, args, lambda code, text: self._step_done(kind, code, text))
+
+    def _step_done(self, kind: str, code: int, text: str) -> None:
+        if code in (126, 127) and kind != "flatpak-user":     # the steps run through pkexec
+            # 126: the password prompt was closed (or not allowed); 127: no authentication agent
+            self.steps = []
+            self._show("ready", "Updates are ready", "The administrator password wasn't given, so nothing was installed.")
+            return
+        if kind == "system":
+            if code in (0, 102, 103):
+                self.system = 0
+                self.restart_needed = self.restart_needed or code == 102
+            elif code == NOT_ENOUGH_SPACE and not self.make_room:
+                self.steps = []
+                marker = space_marker(text) or {}
+                need = human_size(marker.get("need", 0)) if marker.get("need") else "more"
+                self._show("space", "Not enough free space",
+                           f"The update needs about {need} of free space. Chameleon Updater can make room by removing "
+                           "downloaded packages and the oldest update snapshots (it keeps the last one).")
+                return
+            elif needs_license(text) and not self.licenses:
+                self.steps = []
+                self._show("licenses", "A license needs to be accepted",
+                           "Some packages in this update come with a license to accept (for example drivers or codecs).")
+                return
+            else:
+                self.steps = []
+                self._show("problem", "This update needs a decision",
+                           "zypper stopped with a question it can't answer by itself, such as a package conflict. "
+                           "Finish it in Chameleon Updater with a keyboard and mouse. Nothing was changed.")
+                return
+        elif code != 0:
+            self.steps = []
+            self._show("failed", "The apps couldn't be updated",
+                       "The Flatpak update stopped. Try again in a moment.", text.strip().splitlines()[-1][:160] if text.strip() else "")
+            return
+        self._next_step()
+
+    def _all_done(self) -> None:
+        settings().setValue("tv/last_system", 0)      # the TV notice counts from here
+        settings().setValue("tv/last_flatpak", 0)
+        if self.restart_needed:
+            self._show("restart", "Updates are installed", "Restart the TV to finish. Until then it keeps running the old system.")
+        else:
+            self._show("done", "Updates are installed", "Everything is up to date.")
+
+    # ---------------------------------------------------------------- the buttons
+    @pyqtSlot()
+    def restart(self) -> None:
+        if self.fake:
+            QProcess.startDetached(self.fake, ["restart"])
+        else:
+            try:
+                from PyQt6.QtDBus import QDBusConnection, QDBusInterface
+                shutdown = QDBusInterface("org.kde.Shutdown", "/Shutdown", "org.kde.Shutdown", QDBusConnection.sessionBus())
+                if shutdown.isValid():
+                    shutdown.call("logoutAndReboot")       # Plasma ends the session cleanly, then restarts
+                    return
+            except ImportError:
+                pass
+            QProcess.startDetached(systemctl_path(), ["reboot"])
+
+    @pyqtSlot()
+    def openUpdater(self) -> None:
+        installed = shutil.which("tumbleweed-updater")
+        if installed:
+            QProcess.startDetached(installed, [])
+        else:
+            QProcess.startDetached(sys.executable, [str(Path(__file__).resolve())])
+        self.close()
+
+    @pyqtSlot()
+    def close(self) -> None:
+        if self.process:
+            return                  # never in the middle of an update
+        QApplication.instance().quit()
+
+
+def run_tv_update(app: QApplication) -> int:
+    """--tv: the Update Now page (one at a time)."""
+    server_name = f"chameleon-updater-tvupdate-{os.getuid()}"
+    other = QLocalSocket()
+    other.connectToServer(server_name)
+    if other.waitForConnected(500):
+        return 0
+    QLocalServer.removeServer(server_name)
+    server = QLocalServer()
+    server.listen(server_name)
+    tv = TvUpdate()
+    engine = QQmlApplicationEngine()
+    engine.setInitialProperties({"backend": tv})
+    engine.load(QUrl.fromLocalFile(str(qml_file("TvUpdate.qml"))))
+    if not engine.rootObjects():
+        print("The Update Now page couldn't be loaded.", file=sys.stderr)
+        return 1
+    app.tv_update = (tv, engine, server)
+    QTimer.singleShot(300, tv.check)
+    return app.exec()
 
 
 def main() -> int:
@@ -2466,6 +3063,10 @@ def main() -> int:
 
     if "--quit" in arguments:
         return quit_running_copy(server_name)
+    if "--tv-notice" in arguments:
+        return run_tv_notice(app)
+    if "--tv" in arguments:
+        return run_tv_update(app)
 
     # One copy per user: a second start (from the menu) brings up the running one, e.g. the one in the tray.
     other = QLocalSocket()

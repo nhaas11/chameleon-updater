@@ -53,7 +53,13 @@ fi
 echo "Installing Chameleon Updater..."
 sudo install -Dm755 "$app_dir/tumbleweed_updater.py" /usr/libexec/tumbleweed-updater/tumbleweed_updater.py
 sudo install -Dm644 "$app_dir/qml/Main.qml" /usr/libexec/tumbleweed-updater/qml/Main.qml
+sudo install -Dm644 "$app_dir/qml/TvNotice.qml" /usr/libexec/tumbleweed-updater/qml/TvNotice.qml
+sudo install -Dm644 "$app_dir/qml/TvNoticeLayer.qml" /usr/libexec/tumbleweed-updater/qml/TvNoticeLayer.qml
+sudo install -Dm644 "$app_dir/qml/TvUpdate.qml" /usr/libexec/tumbleweed-updater/qml/TvUpdate.qml
+sudo install -Dm644 "$app_dir/chameleon-updater-tv.desktop" /usr/share/applications/chameleon-updater-tv.desktop
+sudo install -Dm644 "$app_dir/chameleon-updater-tv-notice.desktop" /etc/xdg/autostart/chameleon-updater-tv-notice.desktop
 sudo install -Dm755 "$app_dir/chameleon-updater-helper" /usr/libexec/tumbleweed-updater/chameleon-updater-helper
+sudo install -Dm755 "$app_dir/chameleon-updater-install" /usr/libexec/tumbleweed-updater/chameleon-updater-install
 sudo install -Dm644 "$app_dir/tech.gumshoe.chameleon-updater.policy" /usr/share/polkit-1/actions/tech.gumshoe.chameleon-updater.policy
 sudo install -Dm644 "$app_dir/tumbleweed-updater.svg" /usr/libexec/tumbleweed-updater/tumbleweed-updater.svg
 sudo install -Dm644 "$app_dir/tumbleweed-updater.svg" /usr/share/icons/hicolor/scalable/apps/tumbleweed-updater.svg

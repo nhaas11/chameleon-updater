@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Chameleon Updater TV Notice
+Comment=Shows "Updates available" on the TV in Plasma Bigscreen
+Exec=tumbleweed-updater --tv-notice
+Icon=tumbleweed-updater
+Terminal=false
+NoDisplay=true
+OnlyShowIn=KDE;
+X-KDE-autostart-phase=2

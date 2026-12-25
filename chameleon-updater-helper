@@ -24,12 +24,16 @@ It does only these jobs, with checked arguments:
   repo-refresh [--force] [ALIAS ...]   refresh the given repositories (all when none are given)
   key-import FILE --fingerprint FPR ...  import a signing key the user approved
   key-remove gpg-pubkey-XXXXXXXX-XXXXXXXX ...
+  password-free on|off           let the user who runs this install updates without a password (through
+                                 chameleon-updater-install only), or stop that: a polkit rule in
+                                 /etc/polkit-1/rules.d, and the list of those users in /var/lib
 
 Exit code 75 from update means "not enough free space"; the line starting with SPACE_MARKER says how much.
 """
 
 import json
 import os
+import pwd
 import re
 import subprocess
 import sys
@@ -63,6 +67,12 @@ CONFIG_KEYS = {
     "FREE_LIMIT": re.compile(r"^0(\.\d{1,3})?$"),
     "TIMELINE_CREATE": re.compile(r"^(yes|no)$"),
 }
+
+# Updates without a password (Preferences): polkit reads the rule; the window reads the list of users
+INSTALL_ACTION = "tech.gumshoe.chameleon-updater.install"
+RULES_FILE = "/etc/polkit-1/rules.d/49-chameleon-updater.rules"
+STATE_FILE = "/var/lib/chameleon-updater/password-free-users"
+USER_NAME = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
 
 UNITS = {"B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": GIB, "TiB": 1024 ** 4,
          "kB": 1000, "MB": 1000 ** 2, "GB": 1000 ** 3, "TB": 1000 ** 4}
@@ -664,6 +674,71 @@ def cmd_key_remove(args):
     return code
 
 
+# ---------------------------------------------------------------- updates without a password
+
+def password_free_users(path=None):
+    try:
+        with open(path or STATE_FILE, encoding="utf-8") as f:
+            return [line.strip() for line in f if USER_NAME.match(line.strip())]
+    except OSError:
+        return []
+
+
+def rules_text(users):
+    """Only the install action (chameleon-updater-install: installs updates, nothing else), only these users,
+    and only at the computer itself (a local, active session: not over SSH)."""
+    return (
+        "// Written by Chameleon Updater: Preferences > Install updates without asking for my password.\n"
+        "// These users may install updates (only that) without a password while sitting at the computer.\n"
+        "// Switch the option off in Chameleon Updater to remove this file.\n"
+        "polkit.addRule(function(action, subject) {\n"
+        f"    if (action.id == \"{INSTALL_ACTION}\" && subject.local && subject.active &&\n"
+        f"            {json.dumps(users)}.indexOf(subject.user) >= 0) {{\n"
+        "        return polkit.Result.YES;\n"
+        "    }\n"
+        "});\n")
+
+
+def write_file(path, text):
+    """Write a root-owned, world-readable file in one step (a half-written polkit rule is never read)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = path + ".new"
+    with open(temporary, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, path)
+
+
+def cmd_password_free(args, rules_file=None, state_file=None):
+    if args not in (["on"], ["off"]):
+        say("Usage: password-free on|off")
+        return 2
+    try:        # only for the user who asked (pkexec says who that is), never a name given on the command line
+        name = pwd.getpwuid(int(os.environ["PKEXEC_UID"])).pw_name
+    except (KeyError, ValueError):
+        say("Refusing: run this through pkexec.")
+        return 2
+    if not USER_NAME.match(name) or name == "root":
+        say(f"Refusing the user name {name!r}.")
+        return 2
+    rules_file, state_file = rules_file or RULES_FILE, state_file or STATE_FILE
+    users = [u for u in password_free_users(state_file) if u != name]
+    if args == ["on"]:
+        users.append(name)
+    if users:
+        write_file(rules_file, rules_text(users))
+        write_file(state_file, "".join(u + "\n" for u in users))
+    else:
+        for path in (rules_file, state_file):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+    say(f"{name} can now install updates without a password." if args == ["on"]
+        else f"{name} needs the administrator password for updates again.")
+    return 0
+
+
 def main(argv):
     if argv[:1] == ["duplicates"]:
         return cmd_duplicates(argv[1:])     # only reads the rpm database: no root needed
@@ -676,7 +751,8 @@ def main(argv):
     jobs = {"status": cmd_status, "set-config": cmd_set_config, "delete": cmd_delete,
             "free-space": cmd_free_space, "update": cmd_update, "fix-duplicates": cmd_fix_duplicates,
             "repo-add": cmd_repo_add, "repo-modify": cmd_repo_modify, "repo-remove": cmd_repo_remove,
-            "repo-refresh": cmd_repo_refresh, "key-import": cmd_key_import, "key-remove": cmd_key_remove}
+            "repo-refresh": cmd_repo_refresh, "key-import": cmd_key_import, "key-remove": cmd_key_remove,
+            "password-free": cmd_password_free}
     job = jobs.get(argv[0])
     if not job:
         print(__doc__)

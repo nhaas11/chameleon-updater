@@ -12,7 +12,7 @@ _config = tempfile.TemporaryDirectory()
 os.environ['XDG_CONFIG_HOME'] = _config.name
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import tumbleweed_updater as t  # noqa: E402
-from PyQt6.QtCore import QTimer, QUrl  # noqa: E402
+from PyQt6.QtCore import Qt, QTimer, QUrl  # noqa: E402
 from PyQt6.QtQml import QQmlApplicationEngine  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
@@ -38,6 +38,129 @@ class RepositoryChecks(unittest.TestCase):
         self.assertEqual(t.repo_changes(REPO, 'Packman', 90, True, True), [])
         self.assertEqual(t.repo_changes(REPO, ' Codecs ', 70, False, False),
                          ['--disable', '--no-refresh', '--priority', '70', '--name', 'Codecs'])
+
+
+class TvNoticeChecks(unittest.TestCase):
+    def test_in_bigscreen(self):
+        self.assertTrue(t.in_bigscreen({'PLASMA_DEFAULT_SHELL': 'org.kde.plasma.bigscreen'}))
+        self.assertTrue(t.in_bigscreen({'DESKTOP_SESSION': 'plasma-bigscreen-wayland'}))
+        self.assertFalse(t.in_bigscreen({'DESKTOP_SESSION': 'plasma', 'PLASMA_DEFAULT_SHELL': 'org.kde.plasma.desktop'}))
+        self.assertFalse(t.in_bigscreen({}))
+
+    def test_text(self):
+        self.assertEqual(t.updates_text(1, 0), '1 system update')
+        self.assertEqual(t.updates_text(12, 2), '12 system updates and 2 app updates')
+        self.assertEqual(t.updates_text(0, 1), '1 app update')
+
+    def test_due(self):
+        now = 1_000_000.0
+        never = {'time': 0, 'system': 0, 'flatpak': 0}
+        self.assertFalse(t.tv_notice_due(0, 0, never, now))
+        self.assertTrue(t.tv_notice_due(3, 0, never, now))
+        shown = {'time': now - 3600, 'system': 3, 'flatpak': 1}
+        self.assertFalse(t.tv_notice_due(3, 1, shown, now))         # the same, an hour later
+        self.assertTrue(t.tv_notice_due(4, 1, shown, now))          # more
+        self.assertTrue(t.tv_notice_due(3, 2, shown, now))
+        self.assertTrue(t.tv_notice_due(3, 1, dict(shown, time=now - 25 * 3600), now))   # a day later
+
+    def test_bigscreen_hold(self):
+        with tempfile.TemporaryDirectory() as user, tempfile.TemporaryDirectory() as system:
+            self.assertTrue(t.bigscreen_keeps_screen_on([user, system]))        # Bigscreen's default
+            Path(system, 'plasmabigscreenrc').write_text('[General]\npmInhibitionEnabled=false\n')
+            self.assertFalse(t.bigscreen_keeps_screen_on([user, system]))
+            Path(user, 'plasmabigscreenrc').write_text('[General]\nnavigationSoundEnabled=true\npmInhibitionEnabled=true\n')
+            self.assertTrue(t.bigscreen_keeps_screen_on([user, system]))        # the user's file wins
+        shell = ['org.kde.plasmashell', 'Plasma Bigscreen has enabled system-wide inhibition']
+        player = ['Plank Stream', 'Playing a video']
+        self.assertEqual(t.app_inhibitions([shell]), [])
+        self.assertEqual(t.app_inhibitions([shell, player]), [player])
+
+    def test_window_loads(self):
+        self.app = QApplication.instance() or QApplication([])
+        engine = QQmlApplicationEngine()
+        engine.load(QUrl.fromLocalFile(str(t.qml_file('TvNotice.qml'))))
+        self.assertTrue(engine.rootObjects())
+        window = engine.rootObjects()[0]
+        window.setProperty('message', '3 system updates are ready.')
+        t.QMetaObject.invokeMethod(window, 'present')
+        self.assertTrue(window.isVisible())
+
+
+class TvUpdateTests(unittest.TestCase):
+    """The Update Now page with tests/fake_tv.sh standing in for zypper, flatpak and pkexec."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication(['test'])
+
+    def run_page(self, system='ok', press=None, wait=4000):
+        os.environ['CHAMELEON_TV_FAKE'] = str(Path(__file__).with_name('fake_tv.sh'))
+        os.environ['FAKE_SYSTEM'] = system
+        tv = t.TvUpdate()
+        states = []
+        tv.changed.connect(lambda: states.append(tv.state))
+        loop = t.QEventLoop()
+
+        def step():
+            if tv.state == 'ready' and 'pressed' not in states:
+                states.append('pressed')
+                tv.updateNow()
+            elif tv.state not in ('checking', 'updating', 'ready') and not tv.process:
+                loop.quit()
+        tv.changed.connect(lambda: QTimer.singleShot(0, step))
+        QTimer.singleShot(wait, loop.quit)
+        tv.check()
+        loop.exec()
+        os.environ.pop('CHAMELEON_TV_FAKE')
+        return tv, states
+
+    def test_progress_lines(self):
+        self.assertEqual(t.zypper_progress('(12/15) Installing: libfoo-1.2-3.x86_64 ....[done]'),
+                         ('Installing', 12, 15, 'libfoo-1.2-3.x86_64'))
+        self.assertEqual(t.zypper_progress('Retrieving: bar-2.x86_64 (Main Repository) (3/15), 1.2 MiB')[:3],
+                         ('Retrieving', 3, 15))
+        self.assertIsNone(t.zypper_progress('Checking for file conflicts: ....[done]'))
+        self.assertAlmostEqual(t.progress_fraction('Retrieving', 15, 15), 1 / 3)
+        self.assertAlmostEqual(t.progress_fraction('Installing', 15, 15), 1.0)
+
+    def test_outcomes(self):
+        for system, state in (('ok', 'done'), ('reboot', 'restart'), ('space', 'space'), ('license', 'licenses'),
+                              ('conflict', 'problem'), ('cancel', 'ready')):
+            tv, states = self.run_page(system)
+            self.assertIn('updating', states, system)
+            self.assertEqual(tv.state, state, system)
+        self.assertIn('5.4 GB', self.run_page('space')[0].message)
+
+    def test_remote(self):
+        os.environ['CHAMELEON_TV_FAKE'] = str(Path(__file__).with_name('fake_tv.sh'))
+        pressed = []
+
+        class Remote(t.TvUpdate):
+            @t.pyqtSlot()
+            def updateNow(self):
+                pressed.append('update')
+
+            @t.pyqtSlot()
+            def close(self):                                # "Not now"
+                pressed.append('close')
+
+        tv = Remote()
+        engine = QQmlApplicationEngine()
+        engine.setInitialProperties({'backend': tv})
+        engine.load(QUrl.fromLocalFile(str(t.qml_file('TvUpdate.qml'))))
+        self.assertTrue(engine.rootObjects())
+        window = engine.rootObjects()[0]
+        window.show()
+        tv._show('ready', 'Updates are ready')
+        from PyQt6.QtTest import QTest
+        loop = t.QEventLoop()
+        QTimer.singleShot(300, loop.quit)
+        loop.exec()
+        QTest.keyClick(window, Qt.Key.Key_Return)          # the first button has the focus: Update now
+        QTest.keyClick(window, Qt.Key.Key_Right)
+        QTest.keyClick(window, Qt.Key.Key_Return)          # Not now
+        os.environ.pop('CHAMELEON_TV_FAKE')
+        self.assertEqual(pressed, ['update', 'close'])
 
 
 class UpdaterTests(unittest.TestCase):
@@ -102,7 +225,20 @@ class UpdaterTests(unittest.TestCase):
         u.licenses = True
         self.assertTrue(u.upgrade_command().endswith('--auto-agree-with-licenses'))
 
+    def test_bigscreen_hold(self):
+        with tempfile.TemporaryDirectory() as user, tempfile.TemporaryDirectory() as system:
+            self.assertTrue(t.bigscreen_keeps_screen_on([user, system]))        # Bigscreen's default
+            Path(system, 'plasmabigscreenrc').write_text('[General]\npmInhibitionEnabled=false\n')
+            self.assertFalse(t.bigscreen_keeps_screen_on([user, system]))
+            Path(user, 'plasmabigscreenrc').write_text('[General]\nnavigationSoundEnabled=true\npmInhibitionEnabled=true\n')
+            self.assertTrue(t.bigscreen_keeps_screen_on([user, system]))        # the user's file wins
+        shell = ['org.kde.plasmashell', 'Plasma Bigscreen has enabled system-wide inhibition']
+        player = ['Plank Stream', 'Playing a video']
+        self.assertEqual(t.app_inhibitions([shell]), [])
+        self.assertEqual(t.app_inhibitions([shell, player]), [player])
+
     def test_window_loads(self):
+        self.app = QApplication.instance() or QApplication([])
         engine = QQmlApplicationEngine()
         engine.setInitialProperties({'backend': self.updater})
         engine.load(QUrl.fromLocalFile(str(t.qml_file())))

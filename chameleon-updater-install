@@ -1,0 +1,89 @@
+#!/usr/bin/python3
+"""Chameleon Updater's update installer (run through pkexec; polkit action tech.gumshoe.chameleon-updater.install).
+
+It only installs updates, with the zypper and flatpak arguments it sets itself, so a user can be allowed to
+run it without a password (Preferences > Install updates without asking for my password) without being
+allowed anything else as administrator:
+
+  system [--licenses] [--auto-free | --no-check]
+          check the free space first (making room when --auto-free is given), then zypper dup on Tumbleweed
+          and Slowroll or zypper update on Leap, non-interactive; --licenses accepts package licenses
+  flatpak flatpak update --system --noninteractive -y
+
+Problems zypper can't solve on its own (a dependency choice) stop the update; the window then asks for the
+password and runs zypper interactively through chameleon-updater-helper.
+"""
+
+import importlib.machinery
+import importlib.util
+import os
+import sys
+
+HERE = "/usr/libexec/tumbleweed-updater"
+FLATPAK = "/usr/bin/flatpak"
+
+
+def load_helper():
+    """The free-space check and the update itself are the helper's (chameleon-updater-helper, same folder)."""
+    folder = HERE if os.path.isfile(os.path.join(HERE, "chameleon-updater-helper")) \
+        else os.path.dirname(os.path.abspath(__file__))       # a source checkout, for tests
+    loader = importlib.machinery.SourceFileLoader("chameleon_updater_helper",
+                                                  os.path.join(folder, "chameleon-updater-helper"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def zypper_subcommand(os_release="/etc/os-release"):
+    """dup for Tumbleweed and Slowroll, update for Leap; None for systems updated otherwise (MicroOS)."""
+    values = {}
+    try:
+        with open(os_release, encoding="utf-8") as f:
+            for line in f:
+                if "=" in line:
+                    key, value = line.rstrip("\n").split("=", 1)
+                    values[key] = value.strip().strip('"')
+    except OSError:
+        return None
+    searchable = " ".join(values.get(k, "") for k in ("ID", "ID_LIKE", "NAME", "PRETTY_NAME", "VARIANT")).lower()
+    if "micro" in searchable:
+        return None
+    if "tumbleweed" in searchable:
+        return "dup"
+    if "leap" in searchable:
+        return "update"
+    return None
+
+
+def update_arguments(options, subcommand):
+    """The helper's update arguments for these options, or None when they aren't allowed."""
+    allowed = {"--licenses", "--auto-free", "--no-check"}
+    if not subcommand or any(o not in allowed for o in options) or len(set(options)) != len(options) \
+            or {"--auto-free", "--no-check"} <= set(options):
+        return None
+    space = ["--no-check"] if "--no-check" in options else ["--check"]
+    if "--auto-free" in options:
+        space.append("--auto-free")
+    zypper = ["--non-interactive", subcommand]
+    if "--licenses" in options:
+        zypper.append("--auto-agree-with-licenses")
+    return space + ["--"] + zypper
+
+
+def main(argv):
+    if os.geteuid() != 0:
+        print("This program must run as root (through pkexec).", file=sys.stderr)
+        return 1
+    if argv == ["flatpak"]:
+        os.execv(FLATPAK, [FLATPAK, "update", "--system", "--noninteractive", "-y"])
+    if argv[:1] == ["system"]:
+        arguments = update_arguments(argv[1:], zypper_subcommand())
+        if arguments is not None:
+            return load_helper().cmd_update(arguments)
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

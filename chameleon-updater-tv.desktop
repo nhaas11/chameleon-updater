@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Update Now
+GenericName=System Updates
+Comment=Install system and app updates with the remote
+Exec=tumbleweed-updater --tv
+Icon=tumbleweed-updater
+Terminal=false
+Categories=System;PackageManager;
+Keywords=update;upgrade;tv;bigscreen;
+StartupNotify=true

@@ -125,6 +125,57 @@ installer also adds a timer that refreshes them every 6 hours as root
 installs nothing). Without it, checks only see new updates after **Refresh
 Repositories** or another refresh.
 
+## Preferences: install updates without a password
+
+**the menu (⋮) › Preferences… › Password › Install updates without asking for
+my password** lets you install system and Flatpak updates without typing the
+administrator password, for example on a TV with only a remote.
+
+- No password is stored. Switching the option on asks for the password once
+  and writes a polkit rule, `/etc/polkit-1/rules.d/49-chameleon-updater.rules`.
+- The rule covers one program, `chameleon-updater-install`, which only installs
+  updates: it sets zypper's arguments itself (`dup` on Tumbleweed and Slowroll,
+  `update` on Leap, after the free-space check) or runs
+  `flatpak update --system`.
+- It applies only to your user, and only at the computer itself. A connection
+  over the network (SSH) still needs the password.
+- Repositories, signing keys, snapshots, switching packages and updates that
+  need a decision (a package conflict) still ask for the password.
+- Switching the option off, or removing the package, deletes the rule.
+
+## On the TV (Plasma Bigscreen)
+
+Plasma Bigscreen has no system tray and shows no desktop notifications. In a
+Bigscreen session Chameleon Updater starts a small background check at login
+(`tumbleweed-updater --tv-notice`, from `/etc/xdg/autostart`). Every 3 hours
+it looks for system and Flatpak updates, without administrator rights, and
+shows **Updates available** in the top right corner of the TV for 12 seconds.
+The notice never takes the remote's focus.
+
+- It shows when there are more updates than last time, otherwise at most once
+  a day.
+- It waits while something plays (an app keeps the screen on, or a media player
+  such as Chrome or VacuumTube reports over MPRIS that it is playing) or the
+  screen saver runs, and shows after playback stops. Bigscreen's own "keep the
+  screen on" setting doesn't count.
+- It is drawn above full-screen apps through layer-shell when
+  `layer-shell-qt6-imports` is installed, otherwise as an ordinary window that
+  stays on top.
+- Turn it off in **Preferences › TV (Plasma Bigscreen)**.
+
+In other Plasma sessions the background check ends at once.
+
+**Update Now** (in Bigscreen's Applications row; `tumbleweed-updater --tv`) is
+one full-screen page made for the remote: it says how many updates are ready,
+installs them with **Update now**, shows a large progress bar, and offers
+**Restart now** when the update needs it. Arrows move between the buttons, OK
+presses one, Back closes the page (not while updating). It asks for the
+administrator password unless **Install updates without asking for my
+password** is on (see above). When there isn't enough free space it can make
+room and try again, and it can accept a package license; a question zypper
+can't answer by itself, such as a package conflict, is left to the main
+window, which it opens.
+
 ## Disk space and snapshots
 
 On a btrfs system with snapper, every update leaves a "before" and an "after"

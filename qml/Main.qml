@@ -949,7 +949,8 @@ Kirigami.ApplicationWindow {
                     onTriggered: root.backend.savePreferences({
                         discoverOff: discoverSwitch.checked, flathubFirst: flathubSwitch.checked,
                         flatpak: flatpakSwitch.checked, tray: traySwitch.checked, autostart: autostartSwitch.checked,
-                        notify: notifySwitch.checked, interval: intervalSpin.value
+                        notify: notifySwitch.checked, interval: intervalSpin.value,
+                        tvNotice: tvNoticeSwitch.checked
                     })
                 },
                 Kirigami.Action {
@@ -1040,6 +1041,35 @@ Kirigami.ApplicationWindow {
                     to: 24
                     value: prefs.p.interval
                     enabled: prefs.p.trayAvailable && traySwitch.checked
+                }
+            }
+
+            FormCard.FormHeader { title: qsTr("Password") }
+            FormCard.FormCard {
+                _cornerRadius: cardWidthRestricted ? root.cardRadius : 0
+                FormCard.FormSwitchDelegate {
+                    id: passwordFreeSwitch
+                    text: qsTr("Install updates without asking for my password")
+                    checked: root.backend.passwordFree
+                    enabled: prefs.p.passwordFreeAvailable
+                    description: prefs.p.passwordFreeAvailable
+                        ? qsTr("Only installing system and app updates, and only at this computer. Repositories, keys and snapshots still ask. Changing this asks for the password once and applies at once.")
+                        : qsTr("Needs the installed package (chameleon-updater).")
+                    onToggled: {
+                        root.backend.setPasswordFree(checked);
+                        checked = Qt.binding(() => root.backend.passwordFree);   // the real state, once it's done
+                    }
+                }
+            }
+
+            FormCard.FormHeader { title: qsTr("TV (Plasma Bigscreen)") }
+            FormCard.FormCard {
+                _cornerRadius: cardWidthRestricted ? root.cardRadius : 0
+                FormCard.FormSwitchDelegate {
+                    id: tvNoticeSwitch
+                    text: qsTr("Show \u201cUpdates available\u201d on the TV")
+                    checked: prefs.p.tvNotice
+                    description: qsTr("In Plasma Bigscreen, a small notice in the top right corner of the screen, at most once a day for the same updates. It waits while a video plays. Turning it on takes effect at the next login.")
                 }
             }
         }

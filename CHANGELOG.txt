@@ -1,6 +1,37 @@
 Chameleon Updater Change Log
 ============================
 
+Beta .93
+--------
+- On the TV (Plasma Bigscreen): a small "Updates available" notice in the top
+  right corner of the screen, with how many system and app (Flatpak) updates
+  are ready, pointing to Update Now. Bigscreen has no system tray, so the notice is started at login
+  and checks every 3 hours, without administrator rights. It shows when there
+  are more updates than last time, otherwise at most once a day, never takes
+  the remote's focus and fades out after 12 seconds.
+- The notice waits while a video or music plays (an app keeps the screen on,
+  or a media player says it is playing) or the screen saver runs, and shows
+  once playback has stopped.
+- Preferences › TV (Plasma Bigscreen): switch the notice off.
+- Update Now: a tile in Bigscreen's Applications row that opens one
+  full-screen page for the remote: how many updates are ready, Update now,
+  a big progress bar (downloading, then "Installing 12 of 15"), and Restart
+  now when the update needs it. Arrows move between the buttons, OK presses
+  one, Back closes the page. When there isn't enough free space it offers
+  to make room and try again; a license can be accepted from the remote; a
+  question zypper can't answer by itself (a package conflict) is left to
+  Chameleon Updater's window, which the page opens. It also works on the
+  ordinary Plasma desktop (tumbleweed-updater --tv).
+- Preferences › Password: "Install updates without asking for my password".
+  Handy on a TV with a remote: installing system and app updates no longer
+  asks for the administrator password. Only that is allowed, only for your
+  user and only at the computer itself (not over SSH); repositories, keys,
+  snapshots and updates that need a decision still ask. It works through a
+  new program that only installs updates (chameleon-updater-install) and a
+  polkit rule (/etc/polkit-1/rules.d/49-chameleon-updater.rules), which
+  switching the option off, or removing the package, deletes. No password
+  is stored.
+
 Beta .92
 --------
 - The window is rebuilt with Kirigami and Kirigami Addons, in the style of the
