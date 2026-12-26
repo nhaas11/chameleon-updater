@@ -37,7 +37,7 @@ except ImportError:
 
 
 GENERIC_APP_NAME = "Chameleon Updater"
-VERSION = "Beta .93"
+VERSION = "Beta .94"
 ANSI_ESCAPE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 TABLE_RULE = re.compile(r"^-+(\+-+)+\s*$")       # the ---+----+--- line under a zypper table's header
 

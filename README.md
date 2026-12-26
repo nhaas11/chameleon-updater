@@ -78,8 +78,12 @@ conflicts with zypper ("System management is locked", half-finished updates).
 
 Discover can still install Flatpak apps (from Flathub) and firmware updates,
 but not apps from the openSUSE repositories: install those with zypper. Other
-tools that use PackageKit stop working too, such as Cockpit's Software Updates
-page. Untick the option to undo both (`systemctl unmask packagekit.service`, and
+tools that use PackageKit stop working too. Cockpit hides its Software Updates
+page and its line in the Health card ("Checking for package updates…", which
+would otherwise never finish) while PackageKit is off: the package installs
+`/etc/cockpit/packagekit.override.json`, which shows the page only when
+PackageKit isn't masked, so it comes back by itself when PackageKit is turned
+on again, whatever turned it off. Untick the option to undo both (`systemctl unmask packagekit.service`, and
 the notifier starts again).
 
 **Open apps from Flathub first in Discover** makes Flathub Discover's default

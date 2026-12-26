@@ -1,6 +1,13 @@
 Chameleon Updater Change Log
 ============================
 
+Beta .94
+--------
+- Cockpit: while PackageKit is turned off (Preferences › Turn off system
+  updates in Discover, or masked any other way), Cockpit hides its Software
+  Updates page, so its Health card no longer says "Checking for package
+  updates…" for ever. The page comes back by itself when PackageKit is on.
+
 Beta .93
 --------
 - On the TV (Plasma Bigscreen): a small "Updates available" notice in the top

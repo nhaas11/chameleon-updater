@@ -969,7 +969,7 @@ Kirigami.ApplicationWindow {
                     checked: prefs.p.discoverOff
                     enabled: prefs.p.packagekitPresent
                     description: prefs.p.packagekitPresent
-                        ? qsTr("Discover installs system updates through PackageKit, which often conflicts with zypper (\"System management is locked\", half-finished updates). This stops PackageKit and keeps it from starting, and hides Discover's update notifications. Discover can still install Flatpak apps (from Flathub) and firmware updates, but not apps from the openSUSE repositories: install those with zypper, or turn on Flathub first below. Other tools that use PackageKit stop working too, such as Cockpit's Software Updates page. Changing it asks for your administrator password.")
+                        ? qsTr("Discover installs system updates through PackageKit, which often conflicts with zypper (\"System management is locked\", half-finished updates). This stops PackageKit and keeps it from starting, and hides Discover's update notifications. Discover can still install Flatpak apps (from Flathub) and firmware updates, but not apps from the openSUSE repositories: install those with zypper, or turn on Flathub first below. Other tools that use PackageKit stop working too; Cockpit hides its Software Updates page while PackageKit is off. Changing it asks for your administrator password.")
                         : qsTr("PackageKit isn't installed, so Discover can't install system updates anyway.")
                 }
                 FormCard.FormDelegateSeparator {}

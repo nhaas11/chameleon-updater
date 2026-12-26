@@ -1,0 +1,7 @@
+{
+    "conditions": [
+        {"path-exists": "/lib/systemd/system/packagekit.service"},
+        {"path-not-exists": "/sysroot/ostree"},
+        {"path-not-exists": "/etc/systemd/system/packagekit.service"}
+    ]
+}

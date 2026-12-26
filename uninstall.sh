@@ -24,6 +24,9 @@ sudo rm -f /etc/xdg/autostart/chameleon-updater-tv-notice.desktop
 sudo rm -f /etc/polkit-1/rules.d/49-chameleon-updater.rules /var/lib/chameleon-updater/password-free-users
 sudo rm -f /usr/share/icons/hicolor/scalable/apps/tumbleweed-updater.svg
 sudo rm -f /usr/share/polkit-1/actions/tech.gumshoe.chameleon-updater.policy
+if cmp -s "$(dirname "$0")/cockpit-packagekit.override.json" /etc/cockpit/packagekit.override.json; then
+    sudo rm -f /etc/cockpit/packagekit.override.json
+fi
 sudo rm -rf /usr/libexec/tumbleweed-updater
 command -v update-desktop-database >/dev/null 2>&1 && sudo update-desktop-database /usr/share/applications || true
 echo "Chameleon Updater was removed."

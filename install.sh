@@ -64,6 +64,8 @@ sudo install -Dm644 "$app_dir/tech.gumshoe.chameleon-updater.policy" /usr/share/
 sudo install -Dm644 "$app_dir/tumbleweed-updater.svg" /usr/libexec/tumbleweed-updater/tumbleweed-updater.svg
 sudo install -Dm644 "$app_dir/tumbleweed-updater.svg" /usr/share/icons/hicolor/scalable/apps/tumbleweed-updater.svg
 sudo install -Dm644 "$app_dir/tumbleweed-updater.desktop" /usr/share/applications/tumbleweed-updater.desktop
+# Cockpit shows its Software Updates page only while PackageKit is on
+[ -e /etc/cockpit/packagekit.override.json ] || sudo install -Dm644 "$app_dir/cockpit-packagekit.override.json" /etc/cockpit/packagekit.override.json
 
 # Keep the editable user changelog separate from application updates. Once it
 # exists, future installer runs leave the user's copy untouched.
